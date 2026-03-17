@@ -1,0 +1,5 @@
+*.png
+*.pth
+Dinov2_base
+recon_viz
+visuals
