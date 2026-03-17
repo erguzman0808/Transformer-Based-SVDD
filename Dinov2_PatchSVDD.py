@@ -37,6 +37,7 @@ from PIL import Image
 from torchvision import transforms
 from sklearn.cluster import KMeans
 import timm
+import wandb
 
 # ============================================================================
 # CONSTANTS
@@ -225,7 +226,7 @@ def ssim_loss(pred, target, window_size=5):
 # ============================================================================
 def pretrain_autoencoder(dino_model, cls_projector,
                          patch_projector, patch_decoder, loader,
-                         epochs, lr, lambda_ssim, device):
+                         epochs, lr, lambda_ssim, device, step_offset=0):
     """
     Pretrain both branches using reconstruction loss only.
 
@@ -268,7 +269,18 @@ def pretrain_autoencoder(dino_model, cls_projector,
             patch_total += loss_patch.item()
 
         n = len(loader)
-        print(f"  Epoch [{epoch+1}/{epochs}]  CLS: {cls_total/n:.6f}  Patch: {patch_total/n:.6f}")
+        avg_cls   = cls_total   / n
+        avg_patch = patch_total / n
+        avg_total = avg_cls + avg_patch
+        print(f"  Epoch [{epoch+1}/{epochs}]  CLS: {avg_cls:.6f}  Patch: {avg_patch:.6f}")
+        wandb.log({
+            "phase":            0,
+            "phase_name":       "pretrain",
+            "epoch":            epoch + 1,
+            "loss/cls_recon":   avg_cls,
+            "loss/patch_recon": avg_patch,
+            "loss/total":       avg_total,
+        }, step=step_offset + epoch)
     print("Pretrain complete.")
 
 
@@ -330,7 +342,7 @@ def initialize_svdd(dino_model, cls_projector, init_loader, K, nu, eta, device):
 def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader,
                centers, radii_0, radii_final, assignments,
                epochs, lr, lambda_r, nu, device, phase_label="Phase 2: Joint SVDD training",
-               anneal=True):
+               anneal=True, phase_num=2, step_offset=0):
     """
     Fine-tune CLSProjector (SVDD) + PatchProjector + PatchDecoder (reconstruction):
       L_SVDD  = mean_i [ max(0, ||z_cls_i - c_{k_i}||² - R_{k_i}(t)²) ]
@@ -358,6 +370,7 @@ def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader
         R_t   = (1 - sigma) * r0_t + sigma * rf_t   # [K] radii (annealed or fixed at R_final)
 
         svdd_sum = recon_sum = 0.0
+        trimmed_samples = total_samples = 0
         for img_raw, dino_input, idx in loader:
             img_raw                = img_raw.to(device)
             B                      = img_raw.shape[0]
@@ -372,16 +385,19 @@ def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader
             dist_sq = (z_cls - c_i).pow(2).sum(-1)                                    # [B]  eq.(10)
             hinge   = torch.clamp(dist_sq - r_i.pow(2), min=0)                        # [B]  eq.(12)
 
-            # Trimming weight w_i (eq. 13): suppress top-nu violators per cluster.
-            # For each cluster k, compute Q_{1-nu} over strictly positive residuals;
-            # zero out any sample whose hinge exceeds that quantile.
+            # Trimming weight w_i: suppress the top-nu fraction of ALL members per
+            # cluster (ranked by distance), not just violators.
+            # Rationale: if nu=0.2 because 20% of data is noise, those noisy points
+            # may still sit inside the radius early in training and would never be
+            # caught by a violator-only quantile.  Using dist_sq over the full cluster
+            # guarantees exactly nu of each cluster is zeroed each epoch.
             weights = torch.ones(B, device=device)
             for k in range(len(centers)):
                 mask_k = k_i == k
-                pos_k  = mask_k & (hinge > 0)
-                if pos_k.sum() > 0:
-                    q_thresh = torch.quantile(hinge[pos_k].detach(), 1.0 - nu)
-                    weights[mask_k & (hinge > q_thresh)] = 0.0
+                if mask_k.sum() == 0:
+                    continue
+                q_thresh = torch.quantile(dist_sq[mask_k].detach(), 1.0 - nu)
+                weights[mask_k & (dist_sq > q_thresh)] = 0.0
 
             loss_svdd = (weights * hinge).mean()
 
@@ -394,14 +410,45 @@ def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader
             loss = loss_svdd + lambda_r * loss_recon
             opt.zero_grad(); loss.backward(); opt.step()
 
-            svdd_sum  += loss_svdd.item()
-            recon_sum += loss_recon.item()
+            svdd_sum        += loss_svdd.item()
+            recon_sum       += loss_recon.item()
+            trimmed_samples += int((weights == 0).sum().item())
+            total_samples   += B
 
-        n = len(loader)
+        n             = len(loader)
+        avg_svdd      = svdd_sum  / n
+        avg_recon     = recon_sum / n
+        avg_total     = avg_svdd  + lambda_r * avg_recon
+        pct_trimmed   = 100.0 * trimmed_samples / max(total_samples, 1)
+        R_np          = R_t.cpu().numpy()
+
         sigma_str = f"  σ(t): {sigma:.3f}" if anneal else ""
         print(f"  Epoch [{epoch+1}/{epochs}]  "
-              f"SVDD: {svdd_sum/n:.4f}  "
-              f"Recon: {recon_sum/n:.4f}{sigma_str}")
+              f"SVDD: {avg_svdd:.4f}  "
+              f"Recon: {avg_recon:.4f}  "
+              f"Total: {avg_total:.4f}  "
+              f"Trimmed: {pct_trimmed:.1f}%"
+              f"{sigma_str}")
+
+        log_dict = {
+            "phase":              phase_num,
+            "phase_name":         "svdd_train" if anneal else "finetune",
+            "epoch":              epoch + 1,
+            "loss/svdd":          avg_svdd,
+            "loss/recon":         avg_recon,
+            "loss/total":         avg_total,
+            "train/pct_trimmed":  pct_trimmed,
+            "train/n_trimmed":    trimmed_samples,
+        }
+        if anneal:
+            log_dict["annealing/sigma"]  = sigma
+            log_dict["annealing/R_mean"] = float(R_np.mean())
+            log_dict["annealing/R_min"]  = float(R_np.min())
+            log_dict["annealing/R_max"]  = float(R_np.max())
+        # per-cluster current radii
+        for k, r_val in enumerate(R_np):
+            log_dict[f"radii/cluster_{k}"] = float(r_val)
+        wandb.log(log_dict, step=step_offset + epoch)
 
     print("SVDD training complete.")
 
@@ -543,6 +590,30 @@ if __name__ == "__main__":
     print(f"  save → {SAVE_PATH}")
     print("="*60 + "\n")
 
+    wandb.init(
+        project="ClsSVDD",
+        name=run_tag,
+        config={
+            "backbone":        args.backbone,
+            "K":               K,
+            "nu":              NU,
+            "eta":             ETA,
+            "lambda_r":        LAMBDA_R,
+            "lambda_ssim":     LAMBDA_SSIM,
+            "latent_dim":      LATENT_DIM,
+            "kappa":           KAPPA,
+            "pretrain_epochs": PRETRAIN_EPOCHS,
+            "svdd_epochs":     SVDD_EPOCHS,
+            "finetune_epochs": FINETUNE_EPOCHS,
+            "batch_size":      BATCH_SIZE,
+            "lr":              LR,
+            "aug_copies":      AUG_COPIES,
+            "aug_strength":    AUG_STRENGTH,
+            "n_train_images":  None,   # filled in after dataset is built
+            "save_path":       SAVE_PATH,
+        },
+    )
+
     # ---- Device --------------------------------------------------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.set_float32_matmul_precision("high")
@@ -572,6 +643,12 @@ if __name__ == "__main__":
     cls_projector   = CLSProjector(in_dim=dino_dim, latent_dim=LATENT_DIM).to(device)
     patch_projector = PatchProjector(in_dim=dino_dim, latent_dim=LATENT_DIM).to(device)
     patch_decoder   = PatchDecoder(latent_dim=LATENT_DIM, patch_size=PATCH_SIZE).to(device)
+    wandb.watch(
+        [cls_projector, patch_projector, patch_decoder],
+        log="all",          # log gradients + parameters
+        log_freq=50,        # every 50 optimizer steps
+        log_graph=False,
+    )
 
     # ---- Data ----------------------------------------------------------------
     def get_paths(folder, exts=(".png", ".jpg", ".jpeg")):
@@ -594,6 +671,8 @@ if __name__ == "__main__":
     n_base = len(train_paths)
     n_aug  = int(n_base * AUG_COPIES)
     print(f"Base samples: {n_base}  |  Training samples (orig+aug): {n_base + n_aug}")
+    wandb.config.update({"n_train_images": n_base, "n_train_with_aug": n_base + n_aug},
+                        allow_val_change=True)
 
     # init_loader always uses the original un-augmented set so Phase-1 indices are stable
     orig_ds      = PatchDataset(train_paths)
@@ -605,27 +684,37 @@ if __name__ == "__main__":
     pretrain_autoencoder(
         dino_model, cls_projector, patch_projector, patch_decoder, train_loader,
         epochs=PRETRAIN_EPOCHS, lr=LR, lambda_ssim=LAMBDA_SSIM, device=device,
+        step_offset=0,
     )
 
     # ---- Phase 1: Initialize -------------------------------------------------
     centers, radii_0, radii_final, assignments = initialize_svdd(
         dino_model, cls_projector, init_loader, K=K, nu=NU, eta=ETA, device=device,
     )
+    # Log Phase-1 cluster radii as a summary table
+    radii_table = wandb.Table(columns=["cluster", "R_0", "R_final"])
+    for k in range(K):
+        radii_table.add_data(k, float(radii_0[k]), float(radii_final[k]))
+    wandb.log({"phase1/cluster_radii": radii_table})
 
     # ---- Phase 2: Train SVDD -------------------------------------------------
+    svdd_step_offset = PRETRAIN_EPOCHS
     train_svdd(
         dino_model, cls_projector, patch_projector, patch_decoder, train_loader,
         centers, radii_0, radii_final, assignments,
         epochs=SVDD_EPOCHS, lr=LR, lambda_r=LAMBDA_R, nu=NU, device=device,
+        phase_num=2, step_offset=svdd_step_offset,
     )
 
     # ---- Phase 3: Fine-tune with constant R_final (optional) -----------------
     if FINETUNE_EPOCHS > 0:
+        ft_step_offset = PRETRAIN_EPOCHS + SVDD_EPOCHS
         train_svdd(
             dino_model, cls_projector, patch_projector, patch_decoder, train_loader,
             centers, radii_final, radii_final, assignments,
             epochs=FINETUNE_EPOCHS, lr=LR, lambda_r=LAMBDA_R, nu=NU, device=device,
             phase_label="Phase 3: Fine-tuning at fixed R_final", anneal=False,
+            phase_num=3, step_offset=ft_step_offset,
         )
 
     # ---- Save ----------------------------------------------------------------
@@ -658,3 +747,5 @@ if __name__ == "__main__":
             print(f"  [{rank+1}] score={scores[i]:.4f}  {test_paths[idxs[i]]}")
     else:
         print("\nTEST_FOLDER is None — skipping inference.")
+
+    wandb.finish()

@@ -348,6 +348,11 @@ else:
         "Run Dinov2_ClsSVDD_DimReduction.py --mode multi first."
     )
 print(f"Training latents: {train_latents.shape}  categories: {np.unique(train_colors)}")
+if len(train_latents) == 0:
+    raise RuntimeError(
+        f"Training cache is empty: {_train_cache}\n"
+        "Delete it and re-run:  python3 Dinov2_ClsSVDD_DimReduction.py --mode multi"
+    )
 
 # When a subset of categories is requested, restrict training points to those categories
 if args.category is not None:
@@ -356,6 +361,12 @@ if args.category is not None:
     train_latents = train_latents[_mask]
     train_colors  = train_colors[_mask]
     print(f"Filtered training to {_selected_cats}: {train_latents.shape[0]} points")
+    if len(train_latents) == 0:
+        raise RuntimeError(
+            f"No training points found for {_selected_cats} in cache: {_train_cache}\n"
+            "The cache was likely generated with a different set of categories.\n"
+            "Delete it and re-run:  python3 Dinov2_ClsSVDD_DimReduction.py --mode multi"
+        )
 
 # ==============================================================================
 # BUILD FLAT TEST-SET LIST  (all categories, normal + anomalies)
