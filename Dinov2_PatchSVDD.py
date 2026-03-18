@@ -53,35 +53,54 @@ DINO_DIM    = 384                              # dinov2_vits14 patch token dim
 # ============================================================================
 
 class PatchDecoder(nn.Module):
-    """Convolutional decoder (AnoViT-style): spatial patch feature map → reconstructed image.
+    """Convolutional decoder matching the AnoViT paper architecture:
+      - CLS token excluded; patch tokens reshaped to spatial feature map F ∈ R^(√N×√N×D)
+      - F fed directly into decoder (no FC layer) to preserve spatial information
+      - 6 blocks of ConvTranspose2d + ReLU
+      - Final bilinear upsample to match original image size
+      - Sigmoid to bound output to [0, 1]
 
-    Takes [B, N, latent_dim] patch features, reshapes into a 2-D spatial feature map
-    [B, latent_dim, grid, grid], then upsamples to [B, 3, IMG_SIZE, IMG_SIZE] via
-    ConvTranspose2d blocks followed by a bilinear upsample to the exact target size.
+    For 518×518 input with patch_size=14:
+      grid=37, feature map [B, 384, 37, 37]
+      Block 1 (stride=2): [B, 256, 74,  74 ]
+      Block 2 (stride=2): [B, 128, 148, 148]
+      Block 3 (stride=2): [B,  64, 296, 296]
+      Block 4 (stride=1): [B,  32, 296, 296]
+      Block 5 (stride=1): [B,  16, 296, 296]
+      Block 6 (stride=1): [B,   3, 296, 296]
+      Upsample + Sigmoid: [B,   3, 518, 518]
     """
     def __init__(self, latent_dim=DINO_DIM, img_size=IMG_SIZE, patch_size=PATCH_SIZE):
         super().__init__()
-        self.grid = img_size // patch_size   # 16
+        self.grid = img_size // patch_size   # 37 for 518×518
         self.decoder = nn.Sequential(
-            # [B, latent_dim, 16, 16] → [B, 256, 32, 32]
+            # Block 1 — upsample ×2
             nn.ConvTranspose2d(latent_dim, 256, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(256), nn.ReLU(inplace=True),
-            # → [B, 128, 64, 64]
+            nn.ReLU(inplace=True),
+            # Block 2 — upsample ×2
             nn.ConvTranspose2d(256, 128, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
-            # → [B, 64, 128, 128]
+            nn.ReLU(inplace=True),
+            # Block 3 — upsample ×2
             nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(64), nn.ReLU(inplace=True),
-            # 128×128 → img_size×img_size (bilinear upsample + refine conv)
+            nn.ReLU(inplace=True),
+            # Block 4 — refine, no spatial change
+            nn.ConvTranspose2d(64, 32, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(inplace=True),
+            # Block 5 — refine, no spatial change
+            nn.ConvTranspose2d(32, 16, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(inplace=True),
+            # Block 6 — project to RGB, no spatial change
+            nn.ConvTranspose2d(16, 3, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(inplace=True),
+            # Final upsample to exact input image size
             nn.Upsample(size=img_size, mode='bilinear', align_corners=False),
-            nn.Conv2d(64, 3, kernel_size=3, padding=1),
             nn.Sigmoid(),
         )
 
     def forward(self, z):
-        # z: [B, N, latent_dim]
+        # z: [B, N, latent_dim] — patch tokens only (CLS already excluded by backbone extraction)
         B, _, D = z.shape
-        x = z.permute(0, 2, 1).reshape(B, D, self.grid, self.grid)
+        x = z.permute(0, 2, 1).reshape(B, D, self.grid, self.grid)  # [B, D, √N, √N]
         return self.decoder(x)   # [B, 3, img_size, img_size]
 
 

@@ -11,22 +11,22 @@
 #SBATCH --output=/n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/logs_all_classes/PatchSVDD_MVTec_%A_%a.out
 #SBATCH --error=/n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/logs_all_classes/PatchSVDD_MVTec_%A_%a.err
 #SBATCH --partition=seas_gpu
-#SBATCH --gres=gpu:3
+#SBATCH --gres=gpu:2
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=50G
-#SBATCH --time=4:00:00
-#SBATCH --array=0-107         # 4 * 1 * 3 * 3 * 3 * 1 * 1 = 108 combinations (0-indexed)
+#SBATCH --time=5:00:00
+#SBATCH --array=0-0           # 1 * 1 * 1 * 1 * 1 * 1 * 1 = 1 combination (0-indexed)
 #SBATCH --mail-type=BEGIN,END,FAIL
 #SBATCH --mail-user=eguzman@g.harvard.edu
 
 # ==============================================================================
 # Parameter grids — edit these to change the sweep
 # ==============================================================================
-BACKBONE_VALS=(vits14 vitb14 vitl14 vitg14)
+BACKBONE_VALS=(vitl14) #(vits14 vitb14 vitl14 vitg14)
 K_VALS=(15)
-NU_VALS=(0.05 0.1 0.2)
-ETA_VALS=(0.1 0.25)
-LAMBDA_R_VALS=(0.0 10.0 100.0)
+NU_VALS=(0.2) #(0.05 0.1 0.2)
+ETA_VALS=(0.1) #(0.1 0.25)
+LAMBDA_R_VALS=(100.0) #(0.0 10.0 100.0)
 AUG_COPIES_VALS=(0.2)
 AUG_STRENGTH_VALS=(strong)
 
@@ -119,8 +119,8 @@ python3 /n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/Dinov2_PatchSVDD.py \
     --lambda_r       ${LAMBDA_R}     \
     --ssim_weight    0.5             \
     --save_dir       /n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/Models_all_classes \
-    --pretrain_epochs  70            \
-    --svdd_epochs      50            \
+    --pretrain_epochs  100            \
+    --svdd_epochs      100            \
     --finetune_epochs  50            \
     --aug_copies     ${AUG_COPIES}   \
     --aug_strength   ${AUG_STRENGTH} \
