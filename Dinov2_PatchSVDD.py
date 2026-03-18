@@ -44,8 +44,8 @@ import wandb
 # CONSTANTS
 # ============================================================================
 PATCH_SIZE  = 14
-IMG_SIZE    = 224
-NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 256
+IMG_SIZE    = 518
+NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 1369  (37×37 grid, native DINOv2 resolution)
 DINO_DIM    = 384                              # dinov2_vits14 patch token dim
 
 # ============================================================================
@@ -850,7 +850,7 @@ if __name__ == "__main__":
     print(f"Using device: {device}")
 
     # ---- DINOv2 backbone (frozen) --------------------------------------------
-    # img_size=224 overrides timm's default 518; positional embeddings are interpolated.
+    # img_size=518 is the native DINOv2 resolution — no positional embedding interpolation.
     # global_pool='' returns full token sequence [B, N+1, D]: CLS at 0, patches at 1:.
     BACKBONE_CFG = {
         'vits14': ('vit_small_patch14_dinov2.lvd142m', 384),
@@ -862,7 +862,7 @@ if __name__ == "__main__":
     print(f"Loading DINOv2 backbone: {args.backbone}  (dim={dino_dim})")
     dino_model = timm.create_model(
         timm_name, pretrained=True,
-        num_classes=0, global_pool='', img_size=224
+        num_classes=0, global_pool=''
     ).to(device).eval()
     for param in dino_model.parameters():
         param.requires_grad_(False)
