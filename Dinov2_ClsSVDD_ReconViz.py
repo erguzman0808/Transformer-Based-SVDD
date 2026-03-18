@@ -84,14 +84,26 @@ class PatchProjector(nn.Module):
 
 
 class PatchDecoder(nn.Module):
-    def __init__(self, latent_dim, out_dim):
+    """Convolutional decoder (AnoViT-style): [B, N, latent_dim] → [B, 3, IMG_SIZE, IMG_SIZE]."""
+    def __init__(self, latent_dim, img_size=IMG_SIZE, patch_size=PATCH_SIZE):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(latent_dim, latent_dim), nn.GELU(),
-            nn.Linear(latent_dim, latent_dim), nn.GELU(),
-            nn.Linear(latent_dim, out_dim),    nn.Sigmoid(),
+        self.grid = img_size // patch_size   # 16
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(latent_dim, 256, kernel_size=4, stride=2, padding=1),
+            nn.BatchNorm2d(256), nn.ReLU(inplace=True),
+            nn.ConvTranspose2d(256, 128, kernel_size=4, stride=2, padding=1),
+            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
+            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),
+            nn.BatchNorm2d(64), nn.ReLU(inplace=True),
+            nn.Upsample(size=img_size, mode='bilinear', align_corners=False),
+            nn.Conv2d(64, 3, kernel_size=3, padding=1),
+            nn.Sigmoid(),
         )
-    def forward(self, z): return self.net(z)
+
+    def forward(self, z):
+        B, _, D = z.shape
+        x = z.permute(0, 2, 1).reshape(B, D, self.grid, self.grid)
+        return self.decoder(x)   # [B, 3, img_size, img_size]
 
 
 # ==============================================================================
@@ -112,15 +124,13 @@ LATENT_DIM = cfg['LATENT_DIM']
 DINO_DIM   = cfg.get('DINO_DIM', 256)   # default: vits14
 TIMM_MODEL = cfg.get('TIMM_MODEL', 'vit_small_patch14_dinov2.lvd142m')
 
-cls_projector   = CLSProjector(DINO_DIM, LATENT_DIM).to(device)
-patch_projector = PatchProjector(DINO_DIM, LATENT_DIM).to(device)
-patch_decoder   = PatchDecoder(LATENT_DIM, PATCH_DIM).to(device)
+cls_projector = CLSProjector(DINO_DIM, LATENT_DIM).to(device)
+patch_decoder = PatchDecoder(DINO_DIM).to(device)
 
 cls_projector.load_state_dict(ckpt['cls_projector'])
-patch_projector.load_state_dict(ckpt['patch_projector'])
 patch_decoder.load_state_dict(ckpt['patch_decoder'])
 
-for m in [cls_projector, patch_projector, patch_decoder]:
+for m in [cls_projector, patch_decoder]:
     m.eval()
 print("Models loaded.")
 
@@ -155,15 +165,6 @@ gt_transform = transforms.Compose([
     transforms.ToTensor(),
 ])
 
-
-def assemble_patches(decoded_patches):
-    """[256, 588] → [224, 224, 3] numpy for display."""
-    p = PATCH_SIZE
-    n = IMG_SIZE // p   # 16
-    patches = decoded_patches.reshape(n, n, 3, p, p)
-    patches = patches.transpose(2, 0, 3, 1, 4)
-    img = patches.reshape(3, IMG_SIZE, IMG_SIZE)
-    return img.transpose(1, 2, 0)
 
 
 
@@ -240,20 +241,13 @@ with torch.no_grad():
         x     = dino_transform(img).unsqueeze(0).to(device)
         feats = dino_model.forward_features(x)                  # [1, 257, DINO_DIM]
 
-        patch_feats = feats[:, 1:, :].reshape(NUM_PATCHES, -1)  # [256, DINO_DIM]
+        patch_feats = feats[:, 1:, :]                           # [1, 256, DINO_DIM]
 
         # Patch reconstruction
-        z_patch   = patch_projector(patch_feats)                # [256, LATENT_DIM]
-        rec_patch = patch_decoder(z_patch)                      # [256, 588]
+        recon_t = patch_decoder(patch_feats).squeeze(0).cpu()   # [3, 224, 224]
 
         # Target image (raw un-normalized)
         raw_t = display_transform(img)                          # [3, 224, 224]
-
-        # Assemble reconstruction into full image tensor [3, 224, 224]
-        recon_t = torch.tensor(
-            assemble_patches(rec_patch.cpu().numpy()).transpose(2, 0, 1),
-            dtype=torch.float32
-        )
 
         # Image-level MSE: squared error per pixel, averaged across RGB channels → [224, 224]
         error_map = ((recon_t - raw_t) ** 2).mean(dim=0).numpy()   # [224, 224]
@@ -400,16 +394,11 @@ with torch.no_grad():
 
         x           = dino_transform(img).unsqueeze(0).to(device)
         feats       = dino_model.forward_features(x)
-        patch_feats = feats[:, 1:, :].reshape(NUM_PATCHES, -1)
+        patch_feats = feats[:, 1:, :]                              # [1, 256, DINO_DIM]
 
-        z_patch   = patch_projector(patch_feats)
-        rec_patch = patch_decoder(z_patch)
+        recon_t = patch_decoder(patch_feats).squeeze(0).cpu()      # [3, 224, 224]
 
-        raw_t   = display_transform(img)
-        recon_t = torch.tensor(
-            assemble_patches(rec_patch.cpu().numpy()).transpose(2, 0, 1),
-            dtype=torch.float32,
-        )
+        raw_t     = display_transform(img)
         error_map = ((recon_t - raw_t) ** 2).mean(dim=0).numpy()   # [224, 224]
 
         gt_mask = load_gt_mask(args.gt_dir, stem)

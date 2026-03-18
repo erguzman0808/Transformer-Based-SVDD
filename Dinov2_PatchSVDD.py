@@ -36,6 +36,7 @@ import numpy as np
 from PIL import Image
 from torchvision import transforms
 from sklearn.cluster import KMeans
+from sklearn.metrics import roc_auc_score, average_precision_score, precision_recall_curve
 import timm
 import wandb
 
@@ -50,39 +51,38 @@ DINO_DIM    = 384                              # dinov2_vits14 patch token dim
 # ============================================================================
 # ARCHITECTURE
 # ============================================================================
-class PatchProjector(nn.Module):
-    """F: projects DINOv2 patch features within the same dimensionality as the backbone."""
-    def __init__(self, in_dim=DINO_DIM, latent_dim=DINO_DIM):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, in_dim),
-            nn.GELU(),
-            nn.LayerNorm(in_dim),
-            nn.Linear(in_dim, latent_dim),
-        )
-
-    def forward(self, x):
-        return self.net(x)   # [..., latent_dim]
-
 
 class PatchDecoder(nn.Module):
-    """F': reconstructs a 14×14×3 image patch from a latent vector."""
-    def __init__(self, latent_dim=DINO_DIM, patch_size=PATCH_SIZE):
+    """Convolutional decoder (AnoViT-style): spatial patch feature map → reconstructed image.
+
+    Takes [B, N, latent_dim] patch features, reshapes into a 2-D spatial feature map
+    [B, latent_dim, grid, grid], then upsamples to [B, 3, IMG_SIZE, IMG_SIZE] via
+    ConvTranspose2d blocks followed by a bilinear upsample to the exact target size.
+    """
+    def __init__(self, latent_dim=DINO_DIM, img_size=IMG_SIZE, patch_size=PATCH_SIZE):
         super().__init__()
-        self.patch_size = patch_size
-        out_dim = 3 * patch_size * patch_size   # 588
-        self.net = nn.Sequential(
-            nn.Linear(latent_dim, latent_dim),
-            nn.GELU(),
-            nn.Linear(latent_dim, latent_dim),
-            nn.GELU(),
-            nn.Linear(latent_dim, out_dim),
+        self.grid = img_size // patch_size   # 16
+        self.decoder = nn.Sequential(
+            # [B, latent_dim, 16, 16] → [B, 256, 32, 32]
+            nn.ConvTranspose2d(latent_dim, 256, kernel_size=4, stride=2, padding=1),
+            nn.BatchNorm2d(256), nn.ReLU(inplace=True),
+            # → [B, 128, 64, 64]
+            nn.ConvTranspose2d(256, 128, kernel_size=4, stride=2, padding=1),
+            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
+            # → [B, 64, 128, 128]
+            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),
+            nn.BatchNorm2d(64), nn.ReLU(inplace=True),
+            # 128×128 → img_size×img_size (bilinear upsample + refine conv)
+            nn.Upsample(size=img_size, mode='bilinear', align_corners=False),
+            nn.Conv2d(64, 3, kernel_size=3, padding=1),
             nn.Sigmoid(),
         )
 
     def forward(self, z):
-        # z: [N, latent_dim]
-        return self.net(z).view(-1, 3, self.patch_size, self.patch_size)
+        # z: [B, N, latent_dim]
+        B, _, D = z.shape
+        x = z.permute(0, 2, 1).reshape(B, D, self.grid, self.grid)
+        return self.decoder(x)   # [B, 3, img_size, img_size]
 
 
 class CLSProjector(nn.Module):
@@ -172,19 +172,6 @@ class PatchDataset(Dataset):
 # ============================================================================
 # UTILITIES
 # ============================================================================
-def extract_image_patches(img_tensor):
-    """
-    Split image into non-overlapping patches.
-    img_tensor : [B, 3, H, W]
-    Returns    : [B, P, 3, PATCH_SIZE, PATCH_SIZE]
-    """
-    B, C, H, W = img_tensor.shape
-    nH, nW = H // PATCH_SIZE, W // PATCH_SIZE
-    x = img_tensor.unfold(2, PATCH_SIZE, PATCH_SIZE).unfold(3, PATCH_SIZE, PATCH_SIZE)
-    return (x.permute(0, 2, 3, 1, 4, 5)
-             .contiguous()
-             .view(B, nH * nW, C, PATCH_SIZE, PATCH_SIZE))
-
 
 def get_backbone_features(dino_model, dino_input, device):
     """
@@ -225,23 +212,22 @@ def ssim_loss(pred, target, window_size=5):
 # PHASE 0 — PRETRAIN AUTOENCODER
 # ============================================================================
 def pretrain_autoencoder(dino_model, cls_projector,
-                         patch_projector, patch_decoder, loader,
+                         patch_decoder, loader,
                          epochs, lr, lambda_ssim, device, step_offset=0):
     """
     Pretrain both branches using reconstruction loss only.
 
     CLS branch  : CLSProjector output vs backbone CLS features (MSE) — no decoder needed
                   since latent_dim == dino_dim; encourages near-identity init before SVDD.
-    Patch branch: PatchProjector → PatchDecoder → reconstruct image patches (MSE + SSIM)
+    Patch branch: DINOv2 patch tokens → PatchDecoder → reconstruct full image (MSE + SSIM)
 
-    Initialises both projectors before Phase 1 K-Means.
+    Initialises the CLS projector and patch decoder before Phase 1 K-Means.
     """
     opt = torch.optim.Adam(
         list(cls_projector.parameters()) +
-        list(patch_projector.parameters()) + list(patch_decoder.parameters()), lr=lr
+        list(patch_decoder.parameters()), lr=lr
     )
-    cls_projector.train()
-    patch_projector.train(); patch_decoder.train()
+    cls_projector.train(); patch_decoder.train()
     print("\n" + "="*60)
     print(f"Phase 0: Pretraining projectors + patch decoder ({epochs} epochs)")
     print("="*60)
@@ -251,17 +237,14 @@ def pretrain_autoencoder(dino_model, cls_projector,
         for img_raw, dino_input, _ in loader:
             img_raw                  = img_raw.to(device)
             cls_feat, patch_feats    = get_backbone_features(dino_model, dino_input, device)
-            B, P, _                  = patch_feats.shape
 
             # CLS branch — project stays in backbone space; minimise drift from cls_feat
             z_cls    = cls_projector(cls_feat)           # [B, dino_dim]
             loss_cls = F.mse_loss(z_cls, cls_feat)
 
-            # Patch branch — reconstruct image patches
-            z_patch     = patch_projector(patch_feats.reshape(B * P, -1))   # [B*P, d]
-            x_hat       = patch_decoder(z_patch)                             # [B*P, 3, pH, pW]
-            x_gt        = extract_image_patches(img_raw).view(B * P, 3, PATCH_SIZE, PATCH_SIZE)
-            loss_patch  = F.mse_loss(x_hat, x_gt) + lambda_ssim * ssim_loss(x_hat, x_gt)
+            # Patch branch — reconstruct full image directly from DINOv2 patch tokens
+            x_hat      = patch_decoder(patch_feats)         # [B, 3, 224, 224]
+            loss_patch = F.mse_loss(x_hat, img_raw) + lambda_ssim * ssim_loss(x_hat, img_raw)
 
             loss = loss_cls + loss_patch
             opt.zero_grad(); loss.backward(); opt.step()
@@ -339,14 +322,15 @@ def initialize_svdd(dino_model, cls_projector, init_loader, K, nu, eta, device):
 # ============================================================================
 # PHASE 2 — TRAIN SVDD
 # ============================================================================
-def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader,
+def train_svdd(dino_model, cls_projector, patch_decoder, loader,
                centers, radii_0, radii_final, assignments,
-               epochs, lr, lambda_r, nu, device, phase_label="Phase 2: Joint SVDD training",
-               anneal=True, phase_num=2, step_offset=0):
+               epochs, lr, lambda_r, lambda_ssim, nu, device, phase_label="Phase 2: Joint SVDD training",
+               anneal=True, phase_num=2, step_offset=0,
+               eval_cache=None, eval_path_gt_pairs=None, eval_pixel_freq=5):
     """
-    Fine-tune CLSProjector (SVDD) + PatchProjector + PatchDecoder (reconstruction):
+    Fine-tune CLSProjector (SVDD) + PatchDecoder (reconstruction):
       L_SVDD  = mean_i [ max(0, ||z_cls_i - c_{k_i}||² - R_{k_i}(t)²) ]
-      L_recon = L_MSE + L_SSIM  (image patch reconstruction)
+      L_recon = L_MSE + L_SSIM  (image reconstruction from DINOv2 patch tokens)
       L_total = L_SVDD + lambda_r * L_recon
 
     Radii anneal: R(t) = (1-σ) * R^(0) + σ * R^(final),  σ = t / (T-1)
@@ -354,9 +338,9 @@ def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader
     """
     opt = torch.optim.Adam(
         list(cls_projector.parameters()) +
-        list(patch_projector.parameters()) + list(patch_decoder.parameters()), lr=lr
+        list(patch_decoder.parameters()), lr=lr
     )
-    cls_projector.train(); patch_projector.train(); patch_decoder.train()
+    cls_projector.train(); patch_decoder.train()
 
     c_t  = torch.tensor(centers,     device=device, dtype=torch.float32)  # [K, d]
     r0_t = torch.tensor(radii_0,     device=device, dtype=torch.float32)  # [K]
@@ -385,27 +369,33 @@ def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader
             dist_sq = (z_cls - c_i).pow(2).sum(-1)                                    # [B]  eq.(10)
             hinge   = torch.clamp(dist_sq - r_i.pow(2), min=0)                        # [B]  eq.(12)
 
-            # Trimming weight w_i: suppress the top-nu fraction of ALL members per
-            # cluster (ranked by distance), not just violators.
-            # Rationale: if nu=0.2 because 20% of data is noise, those noisy points
-            # may still sit inside the radius early in training and would never be
-            # caught by a violator-only quantile.  Using dist_sq over the full cluster
-            # guarantees exactly nu of each cluster is zeroed each epoch.
+            # Trimming: n_to_trim = nu * |cluster| samples are suppressed, but only
+            # chosen from violators (dist_sq > R²). Non-violators are never trimmed.
+            # If n_to_trim exceeds the number of violators, all violators are trimmed.
             weights = torch.ones(B, device=device)
             for k in range(len(centers)):
-                mask_k = k_i == k
-                if mask_k.sum() == 0:
+                mask_k     = k_i == k
+                n_k        = mask_k.sum().item()
+                if n_k == 0:
                     continue
-                q_thresh = torch.quantile(dist_sq[mask_k].detach(), 1.0 - nu)
-                weights[mask_k & (dist_sq > q_thresh)] = 0.0
+                r_k_sq     = R_t[k].pow(2)
+                violators  = mask_k & (dist_sq.detach() > r_k_sq)
+                n_violators = violators.sum().item()
+                if n_violators == 0:
+                    continue
+                n_to_trim  = min(round(nu * n_k), n_violators)
+                if n_to_trim == 0:
+                    continue
+                # Pick the top n_to_trim violators by distance
+                topk_vals  = torch.topk(dist_sq[violators].detach(), n_to_trim).values
+                threshold  = topk_vals[-1]   # smallest of the top-k
+                weights[violators & (dist_sq.detach() >= threshold)] = 0.0
 
             loss_svdd = (weights * hinge).mean()
 
-            # Patch reconstruction — gradients flow into patch_projector + patch_decoder
-            z_patch    = patch_projector(patch_feats.reshape(B * NUM_PATCHES, -1))    # [B*P, d]
-            x_hat      = patch_decoder(z_patch)                                        # [B*P, 3, pH, pW]
-            x_gt       = extract_image_patches(img_raw).view(B * NUM_PATCHES, 3, PATCH_SIZE, PATCH_SIZE)
-            loss_recon = F.mse_loss(x_hat, x_gt) + ssim_loss(x_hat, x_gt)
+            # Patch reconstruction — gradients flow into patch_decoder
+            x_hat      = patch_decoder(patch_feats)         # [B, 3, 224, 224]
+            loss_recon = F.mse_loss(x_hat, img_raw) + lambda_ssim * ssim_loss(x_hat, img_raw)
 
             loss = loss_svdd + lambda_r * loss_recon
             opt.zero_grad(); loss.backward(); opt.step()
@@ -448,6 +438,53 @@ def train_svdd(dino_model, cls_projector, patch_projector, patch_decoder, loader
         # per-cluster current radii
         for k, r_val in enumerate(R_np):
             log_dict[f"radii/cluster_{k}"] = float(r_val)
+
+        # ---- Per-epoch image-level eval (fast: backbone cached, only projector runs) ----
+        # Metrics are computed per-class (per MVTec category) then averaged.
+        # This is the standard MVTec protocol: AUROC(bottle), AUROC(cable), ...
+        # → mean AUROC = average of those, not a single pooled value.
+        if eval_cache is not None:
+            cls_projector.eval()
+            with torch.no_grad():
+                z_ev = cls_projector(eval_cache['cls_feats'].to(device))     # [N, d]
+                d_ev = (z_ev.unsqueeze(1) - c_t.unsqueeze(0)).norm(dim=-1).min(dim=-1).values
+                s_ev = d_ev.cpu().numpy()
+            cls_projector.train()
+
+            y_ev    = eval_cache['img_labels']
+            cats_ev = eval_cache['img_categories']
+            unique_cats = [c for c in np.unique(cats_ev) if c != '']
+
+            per_auroc, per_auprc, per_f1 = [], [], []
+            for cat in unique_cats:
+                m = cats_ev == cat
+                y_c, s_c = y_ev[m], s_ev[m]
+                if y_c.sum() == 0 or (1 - y_c).sum() == 0:
+                    continue
+                per_auroc.append(float(roc_auc_score(y_c, s_c)))
+                per_auprc.append(float(average_precision_score(y_c, s_c)))
+                p_c, r_c, _ = precision_recall_curve(y_c, s_c)
+                per_f1.append(float((2 * p_c * r_c / (p_c + r_c + 1e-8)).max()))
+
+            if per_auroc:
+                log_dict['eval/mean_auroc']  = float(np.mean(per_auroc))
+                log_dict['eval/mean_auprc']  = float(np.mean(per_auprc))
+                log_dict['eval/mean_f1_max'] = float(np.mean(per_f1))
+
+        # ---- Pixel-level eval every eval_pixel_freq epochs (runs full decoder) ----------
+        if eval_path_gt_pairs and eval_pixel_freq > 0 and (epoch + 1) % eval_pixel_freq == 0:
+            px = evaluate_pixel_level(dino_model, patch_decoder,
+                                      eval_path_gt_pairs, device, n_viz=4)
+            patch_decoder.train()
+            if 'pixel_auroc' in px:
+                log_dict['eval/pixel_auroc'] = px['pixel_auroc']
+                log_dict['eval/pixel_auprc'] = px['pixel_auprc']
+            if 'image_auroc_recon' in px:
+                log_dict['eval/image_auroc_recon'] = px['image_auroc_recon']
+                log_dict['eval/image_auprc_recon'] = px['image_auprc_recon']
+            if 'wandb_pixel_panel' in px:
+                log_dict['eval/pixel_viz'] = px['wandb_pixel_panel']
+
         wandb.log(log_dict, step=step_offset + epoch)
 
     print("SVDD training complete.")
@@ -482,6 +519,188 @@ def compute_anomaly_scores(dino_model, cls_projector, centers, loader, device):
 
 
 # ============================================================================
+# EVALUATION
+# ============================================================================
+@torch.no_grad()
+def build_eval_cache(dino_model, normal_paths, anomaly_paths, device, batch_size=32,
+                     normal_categories=None, anomaly_categories=None):
+    """
+    Pre-extract frozen backbone CLS features for all eval images.
+    Called once before training; reused every epoch since the backbone never updates.
+
+    normal_categories / anomaly_categories : optional list of strings (one per path)
+        e.g. ['bottle', 'bottle', ..., 'cable', ...]
+        When provided, per-category AUROC/AUPRC/F1 are computed each epoch.
+
+    Returns dict with:
+        cls_feats      : FloatTensor [N, D]
+        img_labels     : int array   [N]   (0=normal, 1=anomaly)
+        img_categories : str array   [N]   ('' if not provided)
+    """
+    all_paths = normal_paths + anomaly_paths
+    y_true    = np.array([0]*len(normal_paths) + [1]*len(anomaly_paths), dtype=np.int32)
+
+    if normal_categories is not None and anomaly_categories is not None:
+        all_cats = np.array(list(normal_categories) + list(anomaly_categories), dtype=object)
+    else:
+        all_cats = np.array([''] * len(all_paths), dtype=object)
+
+    ds     = PatchDataset(all_paths)
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False,
+                        num_workers=2, pin_memory=True)
+
+    all_cls, all_idx = [], []
+    for _, dino_input, idx in loader:
+        cls_feat, _ = get_backbone_features(dino_model, dino_input, device)
+        all_cls.append(cls_feat.cpu())
+        all_idx.extend(idx.tolist())
+
+    order   = np.argsort(all_idx)
+    all_cls = torch.cat(all_cls, dim=0)[order]   # [N, D] in original order
+    all_cats = all_cats[order]
+    print(f"  Eval cache built: {len(normal_paths)} normal + {len(anomaly_paths)} anomaly images")
+    return {'cls_feats': all_cls, 'img_labels': y_true, 'img_categories': all_cats}
+
+
+@torch.no_grad()
+def evaluate_image_level(dino_model, cls_projector, centers,
+                          normal_paths, anomaly_paths, device, batch_size=16):
+    """
+    Image-level AUROC / AUPRC / F1-max using min CLS-distance to cluster centers.
+    normal_paths  → label 0 (good)
+    anomaly_paths → label 1 (defect)
+    """
+    all_paths = normal_paths + anomaly_paths
+    y_true    = np.array([0] * len(normal_paths) + [1] * len(anomaly_paths), dtype=np.int32)
+
+    ds     = PatchDataset(all_paths)
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False,
+                        num_workers=2, pin_memory=True)
+
+    scores, idxs = compute_anomaly_scores(dino_model, cls_projector, centers, loader, device)
+    scores = scores[np.argsort(idxs)]   # restore dataset order
+
+    auroc  = float(roc_auc_score(y_true, scores))
+    auprc  = float(average_precision_score(y_true, scores))
+    prec, rec, _ = precision_recall_curve(y_true, scores)
+    f1_max = float((2 * prec * rec / (prec + rec + 1e-8)).max())
+
+    return {'auroc': auroc, 'auprc': auprc, 'f1_max': f1_max}
+
+
+@torch.no_grad()
+def evaluate_pixel_level(dino_model, patch_decoder,
+                          path_gt_pairs, device, n_viz=6):
+    """
+    Pixel-level AUROC / AUPRC using per-pixel reconstruction MSE as anomaly score.
+    Also computes image-level AUROC using max(error_map) per image.
+    Generates a wandb visualization panel (original | recon | error | GT mask).
+
+    path_gt_pairs : list of (image_path, gt_dir) tuples.
+                    gt_dir is the folder containing <stem>_mask.png for that image.
+                    Images whose GT mask is missing are counted as normal (label 0).
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    patch_decoder.eval()
+
+    raw_tf = transforms.Compose([
+        transforms.Resize(IMG_SIZE, interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.CenterCrop(IMG_SIZE),
+        transforms.ToTensor(),
+    ])
+    dino_norm = transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+    gt_tf = transforms.Compose([
+        transforms.Resize(IMG_SIZE, interpolation=transforms.InterpolationMode.NEAREST),
+        transforms.CenterCrop(IMG_SIZE),
+        transforms.ToTensor(),
+    ])
+
+    pixel_scores, pixel_labels = [], []
+    img_max_scores, img_labels = [], []
+    viz_data = []
+
+    for path, gt_dir in path_gt_pairs:
+        stem    = os.path.splitext(os.path.basename(path))[0]
+        img_pil = Image.open(path).convert('RGB')
+        img_raw = raw_tf(img_pil)                                  # [3, 224, 224]
+        dino_in = dino_norm(img_raw).unsqueeze(0).to(device)
+
+        feats       = dino_model.forward_features(dino_in)         # [1, 257, D]
+        patch_feats = feats[:, 1:, :]                              # [1, 256, D]
+
+        recon_t = patch_decoder(patch_feats).squeeze(0).cpu()      # [3, 224, 224]
+
+        error_map = ((recon_t - img_raw) ** 2).mean(dim=0).numpy()  # [224, 224]
+
+        # GT mask — look inside the per-image gt_dir
+        mask_path = os.path.join(gt_dir, f"{stem}_mask.png")
+        gt_mask   = None
+        if os.path.exists(mask_path):
+            m       = Image.open(mask_path).convert('L')
+            gt_mask = (gt_tf(m).squeeze().numpy() > 0.5).astype(np.float32)
+
+        img_max_scores.append(float(error_map.max()))
+        img_labels.append(1 if (gt_mask is not None and gt_mask.max() > 0) else 0)
+
+        if gt_mask is not None:
+            pixel_scores.append(error_map.ravel())
+            pixel_labels.append(gt_mask.ravel())
+
+        if len(viz_data) < n_viz:
+            viz_data.append({
+                'stem':      stem,
+                'original':  img_raw.permute(1, 2, 0).numpy(),
+                'recon':     np.clip(recon_t.permute(1, 2, 0).numpy(), 0, 1),
+                'error_map': error_map,
+                'gt_mask':   gt_mask,
+            })
+
+    out = {}
+
+    if pixel_scores:
+        px_s = np.concatenate(pixel_scores)
+        px_l = np.concatenate(pixel_labels)
+        out['pixel_auroc'] = float(roc_auc_score(px_l, px_s))
+        out['pixel_auprc'] = float(average_precision_score(px_l, px_s))
+
+    il = np.array(img_labels)
+    is_ = np.array(img_max_scores)
+    if il.sum() > 0 and (1 - il).sum() > 0:
+        out['image_auroc_recon'] = float(roc_auc_score(il, is_))
+        out['image_auprc_recon'] = float(average_precision_score(il, is_))
+
+    # Visualization panel
+    if viz_data:
+        n    = len(viz_data)
+        vmax = max(r['error_map'].max() for r in viz_data)
+        fig, axes = plt.subplots(n, 4, figsize=(14, 3.5 * n))
+        if n == 1:
+            axes = axes[np.newaxis, :]
+        for j, title in enumerate(['Original', 'Reconstruction', 'Error Map', 'GT Mask']):
+            axes[0, j].set_title(title, fontweight='bold', fontsize=10)
+        for i, r in enumerate(viz_data):
+            axes[i, 0].imshow(r['original'])
+            axes[i, 0].set_ylabel(r['stem'], fontsize=7)
+            axes[i, 1].imshow(r['recon'])
+            axes[i, 2].imshow(r['error_map'], cmap='hot', vmin=0, vmax=vmax)
+            if r['gt_mask'] is not None:
+                axes[i, 3].imshow(r['gt_mask'], cmap='gray', vmin=0, vmax=1)
+            else:
+                axes[i, 3].text(0.5, 0.5, 'no GT', ha='center', va='center',
+                                transform=axes[i, 3].transAxes, fontsize=9)
+            for j in range(4):
+                axes[i, j].axis('off')
+        plt.tight_layout()
+        out['wandb_pixel_panel'] = wandb.Image(fig, caption="Pixel-level reconstruction error")
+        plt.close(fig)
+
+    return out
+
+
+# ============================================================================
 # MAIN
 # ============================================================================
 if __name__ == "__main__":
@@ -506,6 +725,17 @@ if __name__ == "__main__":
                         help="Combine all 15 MVTec categories into one training set.")
     parser.add_argument("--test_folder",  type=str, default=None,
                         help="Optional: run inference on this folder after training.")
+    parser.add_argument("--eval_normal_dir",  type=str, default=None,
+                        help="Folder of NORMAL test images for image-level AUROC evaluation.")
+    parser.add_argument("--eval_anomaly_dir", type=str, default=None,
+                        help="Folder of ANOMALOUS test images for image-level AUROC evaluation.")
+    parser.add_argument("--eval_gt_dir",      type=str, default=None,
+                        help="Folder of GT masks (<stem>_mask.png) for pixel-level AUROC evaluation. "
+                             "Used together with --eval_anomaly_dir.")
+    parser.add_argument("--eval_mvtec_root",  type=str, default=None,
+                        help="MVTec root dir. Automatically discovers all categories and builds "
+                             "normal/anomaly/GT paths for both image-level and pixel-level eval. "
+                             "Overrides --eval_normal_dir / --eval_anomaly_dir / --eval_gt_dir.")
     parser.add_argument("--save_dir",     type=str,
                         default='/n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/Models')
 
@@ -525,9 +755,9 @@ if __name__ == "__main__":
     parser.add_argument("--svdd_epochs",      type=int,   default=20)
     parser.add_argument("--finetune_epochs",  type=int,   default=0,
                         help="Extra fine-tune epochs after Phase 2 with radii fixed at R_final.")
-    parser.add_argument("--batch_size",       type=int,   default=16)
+    parser.add_argument("--batch_size",       type=int,   default=256)
     parser.add_argument("--lr",              type=float, default=1e-4)
-    parser.add_argument("--ssim_weight",     type=float, default=0.5)
+    parser.add_argument("--ssim_weight",     type=float, default=1.0)
     parser.add_argument("--aug_copies",      type=float, default=0.0,
                         help="Fraction of extra augmented images added to the training set.")
     parser.add_argument("--aug_strength",    type=str,   default='strong', choices=['weak', 'strong'],
@@ -640,11 +870,10 @@ if __name__ == "__main__":
     LATENT_DIM = LATENT_DIM if LATENT_DIM is not None else dino_dim
 
     # ---- Projectors + Decoders -----------------------------------------------
-    cls_projector   = CLSProjector(in_dim=dino_dim, latent_dim=LATENT_DIM).to(device)
-    patch_projector = PatchProjector(in_dim=dino_dim, latent_dim=LATENT_DIM).to(device)
-    patch_decoder   = PatchDecoder(latent_dim=LATENT_DIM, patch_size=PATCH_SIZE).to(device)
+    cls_projector = CLSProjector(in_dim=dino_dim, latent_dim=LATENT_DIM).to(device)
+    patch_decoder = PatchDecoder(latent_dim=dino_dim).to(device)
     wandb.watch(
-        [cls_projector, patch_projector, patch_decoder],
+        [cls_projector, patch_decoder],
         log="all",          # log gradients + parameters
         log_freq=50,        # every 50 optimizer steps
         log_graph=False,
@@ -680,9 +909,61 @@ if __name__ == "__main__":
     train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,  num_workers=4, pin_memory=True)
     init_loader  = DataLoader(orig_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=4, pin_memory=True)
 
+    # ---- Build eval path lists -----------------------------------------------
+    eval_normal_paths  = []
+    eval_anomaly_paths = []
+    eval_path_gt_pairs = []
+    eval_normal_cats   = []   # category label per normal image
+    eval_anomaly_cats  = []   # category label per anomaly image
+
+    if args.eval_mvtec_root:
+        mvtec_root = args.eval_mvtec_root
+        cats = sorted([
+            d for d in os.listdir(mvtec_root)
+            if os.path.isdir(os.path.join(mvtec_root, d, 'train', 'good'))
+        ])
+        print(f"\nMVTec eval — {len(cats)} categories: {cats}")
+        for cat in cats:
+            normal_dir = os.path.join(mvtec_root, cat, 'test', 'good')
+            if os.path.isdir(normal_dir):
+                n_paths = get_paths(normal_dir)
+                eval_normal_paths.extend(n_paths)
+                eval_normal_cats.extend([cat] * len(n_paths))
+            test_base = os.path.join(mvtec_root, cat, 'test')
+            gt_base   = os.path.join(mvtec_root, cat, 'ground_truth')
+            for anom in sorted(os.listdir(test_base)):
+                anom_dir = os.path.join(test_base, anom)
+                gt_dir_a = os.path.join(gt_base, anom)
+                if anom == 'good' or not os.path.isdir(anom_dir):
+                    continue
+                anom_paths = get_paths(anom_dir)
+                eval_anomaly_paths.extend(anom_paths)
+                eval_anomaly_cats.extend([cat] * len(anom_paths))
+                for p in anom_paths:
+                    eval_path_gt_pairs.append((p, gt_dir_a))
+        print(f"  normal: {len(eval_normal_paths)}  anomaly: {len(eval_anomaly_paths)}")
+    elif args.eval_normal_dir or args.eval_anomaly_dir:
+        if args.eval_normal_dir:
+            eval_normal_paths  = get_paths(args.eval_normal_dir)
+            eval_normal_cats   = ['eval'] * len(eval_normal_paths)
+        if args.eval_anomaly_dir:
+            eval_anomaly_paths = get_paths(args.eval_anomaly_dir)
+            eval_anomaly_cats  = ['eval'] * len(eval_anomaly_paths)
+            _gt = args.eval_gt_dir or ''
+            eval_path_gt_pairs = [(p, _gt) for p in eval_anomaly_paths]
+
+    # ---- Pre-extract backbone CLS features for eval (once, backbone frozen) --
+    eval_cache = None
+    if eval_normal_paths and eval_anomaly_paths:
+        print("\nBuilding eval cache (pre-extracting backbone CLS features)...")
+        eval_cache = build_eval_cache(
+            dino_model, eval_normal_paths, eval_anomaly_paths, device, batch_size=BATCH_SIZE,
+            normal_categories=eval_normal_cats, anomaly_categories=eval_anomaly_cats,
+        )
+
     # ---- Phase 0: Pretrain AE ------------------------------------------------
     pretrain_autoencoder(
-        dino_model, cls_projector, patch_projector, patch_decoder, train_loader,
+        dino_model, cls_projector, patch_decoder, train_loader,
         epochs=PRETRAIN_EPOCHS, lr=LR, lambda_ssim=LAMBDA_SSIM, device=device,
         step_offset=0,
     )
@@ -700,28 +981,29 @@ if __name__ == "__main__":
     # ---- Phase 2: Train SVDD -------------------------------------------------
     svdd_step_offset = PRETRAIN_EPOCHS
     train_svdd(
-        dino_model, cls_projector, patch_projector, patch_decoder, train_loader,
+        dino_model, cls_projector, patch_decoder, train_loader,
         centers, radii_0, radii_final, assignments,
-        epochs=SVDD_EPOCHS, lr=LR, lambda_r=LAMBDA_R, nu=NU, device=device,
+        epochs=SVDD_EPOCHS, lr=LR, lambda_r=LAMBDA_R, lambda_ssim=LAMBDA_SSIM, nu=NU, device=device,
         phase_num=2, step_offset=svdd_step_offset,
+        eval_cache=eval_cache, eval_path_gt_pairs=eval_path_gt_pairs,
     )
 
     # ---- Phase 3: Fine-tune with constant R_final (optional) -----------------
     if FINETUNE_EPOCHS > 0:
         ft_step_offset = PRETRAIN_EPOCHS + SVDD_EPOCHS
         train_svdd(
-            dino_model, cls_projector, patch_projector, patch_decoder, train_loader,
+            dino_model, cls_projector, patch_decoder, train_loader,
             centers, radii_final, radii_final, assignments,
-            epochs=FINETUNE_EPOCHS, lr=LR, lambda_r=LAMBDA_R, nu=NU, device=device,
+            epochs=FINETUNE_EPOCHS, lr=LR, lambda_r=LAMBDA_R, lambda_ssim=LAMBDA_SSIM, nu=NU, device=device,
             phase_label="Phase 3: Fine-tuning at fixed R_final", anneal=False,
             phase_num=3, step_offset=ft_step_offset,
+            eval_cache=eval_cache, eval_path_gt_pairs=eval_path_gt_pairs,
         )
 
     # ---- Save ----------------------------------------------------------------
     torch.save({
-        'cls_projector':   cls_projector.state_dict(),
-        'patch_projector': patch_projector.state_dict(),
-        'patch_decoder':   patch_decoder.state_dict(),
+        'cls_projector': cls_projector.state_dict(),
+        'patch_decoder': patch_decoder.state_dict(),
         'centers':     centers,
         'radii_0':     radii_0,
         'radii_final': radii_final,
@@ -747,5 +1029,48 @@ if __name__ == "__main__":
             print(f"  [{rank+1}] score={scores[i]:.4f}  {test_paths[idxs[i]]}")
     else:
         print("\nTEST_FOLDER is None — skipping inference.")
+
+    # ---- Image-level evaluation (optional) ------------------------------------
+    if eval_normal_paths and eval_anomaly_paths:
+        print(f"\nImage-level eval — normal: {len(eval_normal_paths)}  anomaly: {len(eval_anomaly_paths)}")
+        img_metrics = evaluate_image_level(
+            dino_model, cls_projector, centers,
+            eval_normal_paths, eval_anomaly_paths, device, batch_size=BATCH_SIZE,
+        )
+        print(f"  AUROC:   {img_metrics['auroc']:.4f}")
+        print(f"  AUPRC:   {img_metrics['auprc']:.4f}")
+        print(f"  F1-max:  {img_metrics['f1_max']:.4f}")
+        wandb.log({
+            "eval/image_auroc":  img_metrics['auroc'],
+            "eval/image_auprc":  img_metrics['auprc'],
+            "eval/image_f1_max": img_metrics['f1_max'],
+        })
+    else:
+        print("\nNo eval dirs set — skipping image-level evaluation.")
+
+    # ---- Pixel-level evaluation (optional) -----------------------------------
+    if eval_path_gt_pairs:
+        print(f"\nPixel-level eval — {len(eval_path_gt_pairs)} anomaly images")
+        px_metrics = evaluate_pixel_level(
+            dino_model, patch_decoder,
+            eval_path_gt_pairs, device,
+        )
+        log_px = {}
+        if 'pixel_auroc' in px_metrics:
+            print(f"  Pixel AUROC:         {px_metrics['pixel_auroc']:.4f}")
+            print(f"  Pixel AUPRC:         {px_metrics['pixel_auprc']:.4f}")
+            log_px['eval/pixel_auroc'] = px_metrics['pixel_auroc']
+            log_px['eval/pixel_auprc'] = px_metrics['pixel_auprc']
+        if 'image_auroc_recon' in px_metrics:
+            print(f"  Image AUROC (recon): {px_metrics['image_auroc_recon']:.4f}")
+            print(f"  Image AUPRC (recon): {px_metrics['image_auprc_recon']:.4f}")
+            log_px['eval/image_auroc_recon'] = px_metrics['image_auroc_recon']
+            log_px['eval/image_auprc_recon'] = px_metrics['image_auprc_recon']
+        if 'wandb_pixel_panel' in px_metrics:
+            log_px['eval/pixel_viz'] = px_metrics['wandb_pixel_panel']
+        if log_px:
+            wandb.log(log_px)
+    else:
+        print("\nNo GT dirs set — skipping pixel-level evaluation.")
 
     wandb.finish()

@@ -124,6 +124,7 @@ python3 /n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/Dinov2_PatchSVDD.py \
     --finetune_epochs  50            \
     --aug_copies     ${AUG_COPIES}   \
     --aug_strength   ${AUG_STRENGTH} \
-    --data_dirs ${DATA_DIRS}
+    --data_dirs      ${DATA_DIRS}    \
+    --eval_mvtec_root ${DATA_BASE}
 
 echo "Done: $(date)"
