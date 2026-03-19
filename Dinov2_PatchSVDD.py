@@ -104,6 +104,44 @@ class PatchDecoder(nn.Module):
         return self.decoder(x)   # [B, 3, img_size, img_size]
 
 
+class PatchMLPDecoder(nn.Module):
+    """F': per-patch MLP decoder. Each frozen DINOv2 patch token independently
+    reconstructs its own 14×14×3 pixel patch via a shared MLP, then patches are
+    folded back into the full image.
+
+    Because decoding is strictly local (token i → patch i), reconstruction errors are
+    spatially confined — an anomalous patch produces a localised error spike without
+    contaminating neighbouring patches, which is critical for pixel-level anomaly scoring.
+
+    For 518×518 input with patch_size=14:
+      [B, 1369, 384] → MLP → [B, 1369, 588] → fold → [B, 3, 518, 518]
+    """
+    def __init__(self, latent_dim=DINO_DIM, patch_size=PATCH_SIZE, img_size=IMG_SIZE):
+        super().__init__()
+        self.patch_size = patch_size
+        self.grid       = img_size // patch_size
+        out_dim         = 3 * patch_size * patch_size   # 588 for 14×14 patches
+
+        self.net = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim),
+            nn.GELU(),
+            nn.Linear(latent_dim, latent_dim),
+            nn.GELU(),
+            nn.Linear(latent_dim, out_dim),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, z):
+        # z: [B, N, D] — frozen DINOv2 patch tokens (CLS excluded)
+        B, N, _ = z.shape
+        patches = self.net(z)                                              # [B, N, 588]
+        patches = patches.view(B, self.grid, self.grid,
+                               3, self.patch_size, self.patch_size)        # [B, g, g, 3, 14, 14]
+        img = patches.permute(0, 3, 1, 4, 2, 5).reshape(
+            B, 3, self.grid * self.patch_size, self.grid * self.patch_size)  # [B, 3, H, W]
+        return img
+
+
 class CLSProjector(nn.Module):
     """Projects DINOv2 CLS token within the same dimensionality as the backbone."""
     def __init__(self, in_dim=DINO_DIM, latent_dim=DINO_DIM):
@@ -242,10 +280,8 @@ def pretrain_autoencoder(dino_model, cls_projector,
 
     Initialises the CLS projector and patch decoder before Phase 1 K-Means.
     """
-    opt = torch.optim.Adam(
-        list(cls_projector.parameters()) +
-        list(patch_decoder.parameters()), lr=lr
-    )
+    opt_cls   = torch.optim.Adam(cls_projector.parameters(),  lr=lr)
+    opt_recon = torch.optim.Adam(patch_decoder.parameters(),  lr=lr)
     cls_projector.train(); patch_decoder.train()
     print("\n" + "="*60)
     print(f"Phase 0: Pretraining projectors + patch decoder ({epochs} epochs)")
@@ -260,13 +296,12 @@ def pretrain_autoencoder(dino_model, cls_projector,
             # CLS branch — project stays in backbone space; minimise drift from cls_feat
             z_cls    = cls_projector(cls_feat)           # [B, dino_dim]
             loss_cls = F.mse_loss(z_cls, cls_feat)
+            opt_cls.zero_grad(); loss_cls.backward(); opt_cls.step()
 
             # Patch branch — reconstruct full image directly from DINOv2 patch tokens
-            x_hat      = patch_decoder(patch_feats)         # [B, 3, 224, 224]
+            x_hat      = patch_decoder(patch_feats)         # [B, 3, 518, 518]
             loss_patch = F.mse_loss(x_hat, img_raw) + lambda_ssim * ssim_loss(x_hat, img_raw)
-
-            loss = loss_cls + loss_patch
-            opt.zero_grad(); loss.backward(); opt.step()
+            opt_recon.zero_grad(); loss_patch.backward(); opt_recon.step()
             cls_total   += loss_cls.item()
             patch_total += loss_patch.item()
 
@@ -343,22 +378,23 @@ def initialize_svdd(dino_model, cls_projector, init_loader, K, nu, eta, device):
 # ============================================================================
 def train_svdd(dino_model, cls_projector, patch_decoder, loader,
                centers, radii_0, radii_final, assignments,
-               epochs, lr, lambda_r, lambda_ssim, nu, device, phase_label="Phase 2: Joint SVDD training",
+               epochs, lr, lambda_ssim, nu, device, phase_label="Phase 2: Joint SVDD training",
                anneal=True, phase_num=2, step_offset=0,
                eval_cache=None, eval_path_gt_pairs=None, eval_pixel_freq=5):
     """
     Fine-tune CLSProjector (SVDD) + PatchDecoder (reconstruction):
       L_SVDD  = mean_i [ max(0, ||z_cls_i - c_{k_i}||² - R_{k_i}(t)²) ]
       L_recon = L_MSE + L_SSIM  (image reconstruction from DINOv2 patch tokens)
-      L_total = L_SVDD + lambda_r * L_recon
+
+    Each branch has its own optimizer to decouple gradient scales:
+      opt_svdd  updates CLSProjector  at lr
+      opt_recon updates PatchDecoder  at lr * 0.01
 
     Radii anneal: R(t) = (1-σ) * R^(0) + σ * R^(final),  σ = t / (T-1)
     Cluster assignments k_i are FIXED from Phase 1 (one per image).
     """
-    opt = torch.optim.Adam(
-        list(cls_projector.parameters()) +
-        list(patch_decoder.parameters()), lr=lr
-    )
+    opt_svdd  = torch.optim.Adam(cls_projector.parameters(), lr=lr)
+    opt_recon = torch.optim.Adam(patch_decoder.parameters(), lr=lr)
     cls_projector.train(); patch_decoder.train()
 
     c_t  = torch.tensor(centers,     device=device, dtype=torch.float32)  # [K, d]
@@ -412,12 +448,13 @@ def train_svdd(dino_model, cls_projector, patch_decoder, loader,
 
             loss_svdd = (weights * hinge).mean()
 
-            # Patch reconstruction — gradients flow into patch_decoder
-            x_hat      = patch_decoder(patch_feats)         # [B, 3, 224, 224]
-            loss_recon = F.mse_loss(x_hat, img_raw) + lambda_ssim * ssim_loss(x_hat, img_raw)
+            # SVDD branch — only CLSProjector updated
+            opt_svdd.zero_grad(); loss_svdd.backward(); opt_svdd.step()
 
-            loss = loss_svdd + lambda_r * loss_recon
-            opt.zero_grad(); loss.backward(); opt.step()
+            # Patch reconstruction — only PatchDecoder updated
+            x_hat      = patch_decoder(patch_feats)         # [B, 3, 518, 518]
+            loss_recon = F.mse_loss(x_hat, img_raw) + lambda_ssim * ssim_loss(x_hat, img_raw)
+            opt_recon.zero_grad(); loss_recon.backward(); opt_recon.step()
 
             svdd_sum        += loss_svdd.item()
             recon_sum       += loss_recon.item()
@@ -427,7 +464,7 @@ def train_svdd(dino_model, cls_projector, patch_decoder, loader,
         n             = len(loader)
         avg_svdd      = svdd_sum  / n
         avg_recon     = recon_sum / n
-        avg_total     = avg_svdd  + lambda_r * avg_recon
+        avg_total     = avg_svdd  + avg_recon
         pct_trimmed   = 100.0 * trimmed_samples / max(total_samples, 1)
         R_np          = R_t.cpu().numpy()
 
@@ -767,7 +804,6 @@ if __name__ == "__main__":
                              "training categories (1 for single folder, 15 for --mvtec_all).")
     parser.add_argument("--nu",              type=float, default=0.1,  help="Outlier fraction for initial radius")
     parser.add_argument("--eta",             type=float, default=0.5,  help="Shrink factor: R_final = eta * R_0")
-    parser.add_argument("--lambda_r",        type=float, default=1.0,  help="Reconstruction loss weight")
     parser.add_argument("--kappa",           type=int,   default=32,   help="Top-κ patches for anomaly score (inference only)")
     parser.add_argument("--latent_dim",      type=int,   default=None, help="Projector output dimension (default: same as backbone dim)")
     parser.add_argument("--pretrain_epochs",  type=int,   default=10,   help="Epochs for Phase 0 autoencoder pretraining")
@@ -807,7 +843,6 @@ if __name__ == "__main__":
     K               = args.K if args.K is not None else num_categories
     NU              = args.nu
     ETA             = args.eta
-    LAMBDA_R        = args.lambda_r
     KAPPA           = args.kappa
     LATENT_DIM      = args.latent_dim   # resolved to dino_dim below after backbone loads
     PRETRAIN_EPOCHS  = args.pretrain_epochs
@@ -820,7 +855,7 @@ if __name__ == "__main__":
     AUG_STRENGTH     = args.aug_strength
 
     os.makedirs(args.save_dir, exist_ok=True)
-    run_tag   = f"{args.backbone}_K{K}_nu{NU}_eta{ETA}_lambda{LAMBDA_R}"
+    run_tag   = f"{args.backbone}_K{K}_nu{NU}_eta{ETA}"
     if args.data_dirs is not None:
         cat_prefix = f"data_dirs{len(args.data_dirs)}_"
     elif args.mvtec_all:
@@ -833,7 +868,7 @@ if __name__ == "__main__":
 
     print("\n" + "="*60)
     print(f"RUN: {run_tag}")
-    print(f"  K={K}  nu={NU}  eta={ETA}  lambda_r={LAMBDA_R}")
+    print(f"  K={K}  nu={NU}  eta={ETA}")
     print(f"  latent_dim={LATENT_DIM}  kappa={KAPPA} (inference only)")
     print(f"  pretrain_epochs={PRETRAIN_EPOCHS}  svdd_epochs={SVDD_EPOCHS}")
     print(f"  save → {SAVE_PATH}")
@@ -847,7 +882,6 @@ if __name__ == "__main__":
             "K":               K,
             "nu":              NU,
             "eta":             ETA,
-            "lambda_r":        LAMBDA_R,
             "lambda_ssim":     LAMBDA_SSIM,
             "latent_dim":      LATENT_DIM,
             "kappa":           KAPPA,
@@ -890,7 +924,7 @@ if __name__ == "__main__":
 
     # ---- Projectors + Decoders -----------------------------------------------
     cls_projector = CLSProjector(in_dim=dino_dim, latent_dim=LATENT_DIM).to(device)
-    patch_decoder = PatchDecoder(latent_dim=dino_dim).to(device)
+    patch_decoder = PatchMLPDecoder(latent_dim=dino_dim).to(device)
     wandb.watch(
         [cls_projector, patch_decoder],
         log="all",          # log gradients + parameters
@@ -1002,7 +1036,7 @@ if __name__ == "__main__":
     train_svdd(
         dino_model, cls_projector, patch_decoder, train_loader,
         centers, radii_0, radii_final, assignments,
-        epochs=SVDD_EPOCHS, lr=LR, lambda_r=LAMBDA_R, lambda_ssim=LAMBDA_SSIM, nu=NU, device=device,
+        epochs=SVDD_EPOCHS, lr=LR, lambda_ssim=LAMBDA_SSIM, nu=NU, device=device,
         phase_num=2, step_offset=svdd_step_offset,
         eval_cache=eval_cache, eval_path_gt_pairs=eval_path_gt_pairs,
     )
@@ -1013,7 +1047,7 @@ if __name__ == "__main__":
         train_svdd(
             dino_model, cls_projector, patch_decoder, train_loader,
             centers, radii_final, radii_final, assignments,
-            epochs=FINETUNE_EPOCHS, lr=LR, lambda_r=LAMBDA_R, lambda_ssim=LAMBDA_SSIM, nu=NU, device=device,
+            epochs=FINETUNE_EPOCHS, lr=LR, lambda_ssim=LAMBDA_SSIM, nu=NU, device=device,
             phase_label="Phase 3: Fine-tuning at fixed R_final", anneal=False,
             phase_num=3, step_offset=ft_step_offset,
             eval_cache=eval_cache, eval_path_gt_pairs=eval_path_gt_pairs,
