@@ -86,24 +86,23 @@ CACHE_FILE = args.cache or (SINGLE_CACHE if MODE == 'single' else MULTI_CACHE)
 # ARCHITECTURE  (must match training)
 # ==============================================================================
 PATCH_SIZE  = 14
-IMG_SIZE    = 224
-NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 256
-DINO_DIM    = 384
+IMG_SIZE    = 518
+NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 1369
+DINO_DIM    = 1024
 
 
-class PatchProjector(nn.Module):
-    def __init__(self, in_dim=DINO_DIM, latent_dim=128, hidden_dim=None):
+class CLSProjector(nn.Module):
+    def __init__(self, in_dim=DINO_DIM, latent_dim=DINO_DIM):
         super().__init__()
-        h = hidden_dim if hidden_dim is not None else in_dim
         self.net = nn.Sequential(
-            nn.Linear(in_dim, h),
+            nn.Linear(in_dim, in_dim),
             nn.GELU(),
-            nn.LayerNorm(h),
-            nn.Linear(h, latent_dim),
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, latent_dim),
         )
 
     def forward(self, x):
-        return self.net(x)
+        return self.net(x)   # [B, latent_dim]
 
 
 def infer_timm_model(dino_dim, fallback='vit_small_patch14_dinov2.lvd142m'):
@@ -134,16 +133,14 @@ print(f"Loading PatchSVDD model: {args.model_path}")
 ckpt       = torch.load(args.model_path, map_location=device, weights_only=False)
 cfg        = ckpt['config']
 LATENT_DIM = cfg['LATENT_DIM']
-proj_key   = 'patch_projector' if 'patch_projector' in ckpt else 'projector'
-proj_state = ckpt[proj_key]
+proj_state = ckpt['cls_projector']
 DINO_DIM   = cfg.get('DINO_DIM', cfg.get('dino_dim', proj_state['net.0.weight'].shape[1]))
-hidden_dim = proj_state['net.0.weight'].shape[0]
 timm_model = cfg.get('TIMM_MODEL', cfg.get('timm_model', infer_timm_model(DINO_DIM)))
 
-projector = PatchProjector(DINO_DIM, LATENT_DIM, hidden_dim).to(device)
+projector = CLSProjector(DINO_DIM, LATENT_DIM).to(device)
 projector.load_state_dict(proj_state)
 projector.eval()
-print(f"Patch projector loaded  (dino_dim={DINO_DIM}, hidden_dim={hidden_dim}, latent_dim={LATENT_DIM})")
+print(f"CLS projector loaded  (dino_dim={DINO_DIM}, latent_dim={LATENT_DIM})")
 
 print(f"Loading DINOv2 backbone: {timm_model}")
 dino_model = timm.create_model(
@@ -219,7 +216,7 @@ else:
     raise ValueError(f"Unknown mode: {MODE!r}")
 
 # ==============================================================================
-# EXTRACT PATCH LATENTS  (mean of 256 patch latents per image → [N, latent_dim])
+# EXTRACT CLS LATENTS  (CLS projected token per image → [N, latent_dim])
 # ==============================================================================
 if os.path.exists(CACHE_FILE):
     print(f"Loading cached latents: {CACHE_FILE}")
@@ -238,12 +235,11 @@ else:
 
             img    = Image.open(path).convert('RGB')
             x      = dino_transform(img).unsqueeze(0).to(device)
-            feats  = dino_model.forward_features(x)                    # [1, 257, DINO_DIM]
-            patches = feats[:, 1:, :].contiguous()                     # [1, 256, DINO_DIM]
-            z      = projector(patches.reshape(NUM_PATCHES, -1))       # [256, latent_dim]
-            mean_z = z.mean(dim=0).cpu().numpy()                       # [latent_dim]
+            feats    = dino_model.forward_features(x)                  # [1, 1370, DINO_DIM]
+            cls_feat = feats[:, 0, :].contiguous()                     # [1, DINO_DIM]
+            z        = projector(cls_feat).squeeze(0).cpu().numpy()    # [latent_dim]
 
-            latent_list.append(mean_z)
+            latent_list.append(z)
 
             if MODE == 'single':
                 color_list.append(path_to_color(path))

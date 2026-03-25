@@ -31,10 +31,16 @@ parser.add_argument('--aug_strength', type=str, default='strong', choices=['mild
                     help='Augmentation strength: mild or strong (default: strong)')
 parser.add_argument('--preview_aug',  action='store_true',
                     help='Save a grid of original + augmented versions and exit (no latent extraction)')
+parser.add_argument('--K',            type=int, default=None,
+                    help='Override number of K-Means clusters. Default: number of unique categories.')
 parser.add_argument('--eval_anomaly', action='store_true',
                     help='Compute normal vs anomaly distance histograms and ROC/PR metrics per category.')
 parser.add_argument('--anomaly_dir',  type=str, default=None,
                     help='[single mode] Folder of anomaly images for --eval_anomaly.')
+parser.add_argument('--cache',        type=str, default=None,
+                    help='Path to an existing .npz cache file (e.g. DINOv2_cluster_analysis_all.npz). '
+                         'Supports both DimReduction format (latent_array+colors_arr) and '
+                         'ClusterAnalysis format (feats key only).')
 args = parser.parse_args()
 
 _model_stem = 'DINOv2'
@@ -48,13 +54,13 @@ print(f"Using device: {device}")
 # LOAD DINOV2 MODEL
 # ============================================================================
 print("Loading DINOv2 model...")
-dino_model = torch.hub.load('facebookresearch/dinov2', 'dinov2_vits14').to(device).eval()
+dino_model = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitl14').to(device).eval()
 print("DINOv2 model loaded successfully!")
 
 # ============================================================================
 # TRANSFORMS FOR DINOV2
 # ============================================================================
-IMG_SIZE = 224
+IMG_SIZE = 518
 
 dino_transform = transforms.Compose([
     transforms.Resize(IMG_SIZE, interpolation=transforms.InterpolationMode.BICUBIC),
@@ -71,33 +77,74 @@ _spatial_aug_mild = transforms.Compose([
     transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2, hue=0.05),
 ])
 
-# ---- Strong augmentation (PIL-stage + tensor-stage) ------------------------
-_spatial_aug_strong = transforms.Compose([
-    transforms.RandomHorizontalFlip(p=0.5),
-    transforms.RandomVerticalFlip(p=0.5),
-    transforms.RandomRotation(degrees=180, interpolation=transforms.InterpolationMode.BICUBIC),
-    transforms.RandomResizedCrop(IMG_SIZE, scale=(0.3, 1.0), ratio=(0.75, 1.33),
-                                  interpolation=transforms.InterpolationMode.BICUBIC),
-    transforms.ColorJitter(brightness=0.8, contrast=0.8, saturation=0.6, hue=0.2),
-    transforms.RandomApply([transforms.GaussianBlur(kernel_size=11, sigma=(0.5, 5.0))], p=0.5),
-    transforms.RandomGrayscale(p=0.3),
-    transforms.RandomSolarize(threshold=128, p=0.3),
-    transforms.RandomPosterize(bits=2, p=0.3),
-])
-_tensor_aug_strong = transforms.RandomApply(
-    [transforms.RandomErasing(p=1.0, scale=(0.1, 0.4), ratio=(0.3, 3.0), value=0)], p=0.5
-)
+# ---- Strong augmentation: local defects (scratches, stains, blur patches) --
+import random as _random
+from PIL import ImageDraw, ImageFilter
+
+import math as _math
+
+def _add_scratches(img, n=3):
+    """Draw thin random lines simulating surface scratches."""
+    draw = ImageDraw.Draw(img)
+    w, h = img.size
+    for _ in range(n):
+        x0, y0 = _random.randint(0, w), _random.randint(0, h)
+        length  = _random.randint(w // 4, w // 2)
+        angle   = _random.uniform(0, _math.pi)
+        x1 = int(x0 + length * _math.cos(angle))
+        y1 = int(y0 + length * _math.sin(angle))
+        brightness = _random.randint(160, 255)
+        color = (brightness, brightness, brightness)
+        width = _random.randint(1, 5)
+        draw.line([(x0, y0), (x1, y1)], fill=color, width=width)
+    return img
+
+def _add_stains(img, n=2):
+    """Draw semi-transparent elliptical blobs simulating stains."""
+    overlay = img.copy()
+    draw    = ImageDraw.Draw(overlay)
+    w, h    = img.size
+    for _ in range(n):
+        cx, cy = _random.randint(0, w), _random.randint(0, h)
+        rx = _random.randint(w // 8, w // 3)
+        ry = _random.randint(h // 8, h // 3)
+        r, g, b = _random.randint(60, 180), _random.randint(40, 130), _random.randint(10, 80)
+        draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(r, g, b))
+    alpha = _random.uniform(0.3, 0.6)
+    return Image.blend(img, overlay, alpha)
+
+def _add_blur_patches(img, n=2):
+    """Blur random rectangular patches of the image."""
+    w, h = img.size
+    for _ in range(n):
+        pw = _random.randint(w // 5, w // 2)
+        ph = _random.randint(h // 5, h // 2)
+        x0 = _random.randint(0, w - pw)
+        y0 = _random.randint(0, h - ph)
+        patch  = img.crop((x0, y0, x0 + pw, y0 + ph))
+        radius = _random.randint(8, 20)
+        patch  = patch.filter(ImageFilter.GaussianBlur(radius=radius))
+        img.paste(patch, (x0, y0))
+    return img
+
+def _apply_defect_aug(img):
+    """Apply a random subset of defect augmentations to a PIL image."""
+    if _random.random() < 0.8:
+        img = _add_scratches(img, n=_random.randint(2, 6))
+    if _random.random() < 0.7:
+        img = _add_stains(img, n=_random.randint(1, 4))
+    if _random.random() < 0.8:
+        img = _add_blur_patches(img, n=_random.randint(1, 3))
+    return img
 
 def _apply_aug(path):
     """Open an image, apply augmentation, return DINOv2 input tensor (1, C, H, W)."""
     img = Image.open(path).convert('RGB')
     if args.aug_strength == 'mild':
         img = _spatial_aug_mild(img)
-        x   = dino_transform(img)
     else:
-        img = _spatial_aug_strong(img)
-        x   = dino_transform(img)
-        x   = _tensor_aug_strong(x)
+        img = _apply_defect_aug(img)
+    x = dino_transform(img)
     return x.unsqueeze(0).to(device)
 
 
@@ -162,6 +209,8 @@ print(f"Selected categories ({len(_selected_cats)}): {_selected_cats}")
 
 _cache_suffix    = '_'.join(_selected_cats) if args.category else 'all'
 cache_file_multi = f'{_model_stem}_multi_{_cache_suffix}_cache.npz'
+if args.cache:
+    cache_file_multi = args.cache
 
 # ============================================================================
 # BUILD IMAGE LIST & LABELS DEPENDING ON MODE
@@ -213,10 +262,9 @@ if args.preview_aug:
         aug_img = Image.open(sample_path).convert('RGB')
         if args.aug_strength == 'mild':
             aug_img = _spatial_aug_mild(aug_img)
-            aug_img = aug_img.resize((IMG_SIZE, IMG_SIZE))
         else:
-            aug_img = _spatial_aug_strong(aug_img)
-            aug_img = aug_img.resize((IMG_SIZE, IMG_SIZE))
+            aug_img = _apply_defect_aug(aug_img)
+        aug_img = aug_img.resize((IMG_SIZE, IMG_SIZE))
         axes_p[j + 1].imshow(aug_img)
         axes_p[j + 1].set_title(f"Aug {j+1} ({args.aug_strength})")
         axes_p[j + 1].axis('off')
@@ -234,8 +282,21 @@ if args.preview_aug:
 if os.path.exists(cache_file):
     print(f"\nLoading cached features from: {cache_file}")
     cache = np.load(cache_file, allow_pickle=True)
-    latent_array = cache['latent_array']
-    colors_arr = cache['colors_arr']
+    # Support both DimReduction format (latent_array+colors_arr) and
+    # ClusterAnalysis format (feats key, colors reconstructed from labels).
+    if 'latent_array' in cache:
+        latent_array = cache['latent_array']
+        colors_arr   = cache['colors_arr']
+    else:  # ClusterAnalysis format
+        latent_array = cache['feats']
+        if len(_multi_labels) != len(latent_array):
+            raise ValueError(
+                f"Cache '{cache_file}' has {len(latent_array)} features but the current "
+                f"image scan found {len(_multi_labels)} images ({_selected_cats}).\n"
+                f"The cache was likely built with a different category selection.\n"
+                f"Delete '{cache_file}' and re-run to rebuild it for the current selection."
+            )
+        colors_arr = np.array([category_colors[lbl] for lbl in _multi_labels])
     print(f"Loaded {len(latent_array)} cached features.")
 else:
     print("\nExtracting DINOv2 features...")
@@ -353,13 +414,13 @@ print("UMAP reduction complete.")
 print("\nEvaluating clustering against ground-truth color labels...")
 
 unique_colors = np.unique(colors_arr)
-num_classes = len(unique_colors)
+num_classes = args.K if args.K is not None else len(unique_colors)
 
 # Map string labels to integer IDs
 label_to_id = {c: i for i, c in enumerate(unique_colors)}
 true_labels = np.array([label_to_id[c] for c in colors_arr])
 
-# K-Means with k = number of unique terrain types
+# K-Means with k = num_classes (overridable via --K)
 kmeans = KMeans(n_clusters=num_classes, random_state=42, n_init=10)
 cluster_ids = kmeans.fit_predict(latent_array)
 cluster_centers = kmeans.cluster_centers_   # shape (num_classes, D)
@@ -367,7 +428,11 @@ cluster_centers = kmeans.cluster_centers_   # shape (num_classes, D)
 id_to_label      = {v: k for k, v in label_to_id.items()}
 cluster_palette  = plt.cm.tab10(np.linspace(0, 1, max(num_classes, 2)))
 
-if num_classes > 1:
+# Hungarian matching is only valid when K == number of true label classes
+_n_true_classes  = len(unique_colors)
+_can_match        = num_classes > 1 and num_classes == _n_true_classes
+
+if _can_match:
     # -- Hungarian matching: find the best cluster -> label assignment ------
     cost_matrix = np.zeros((num_classes, num_classes), dtype=int)
     for true_id, cluster_id in zip(true_labels, cluster_ids):
@@ -382,23 +447,9 @@ if num_classes > 1:
     nmi         = normalized_mutual_info_score(true_labels, cluster_ids)
     conf_matrix = confusion_matrix(true_labels, predicted_labels)
 
-    sil_sample_size = min(5000, len(latent_array))
-    rng     = np.random.default_rng(42)
-    sil_idx = rng.choice(len(latent_array), size=sil_sample_size, replace=False)
-    sil_global  = silhouette_score(latent_array[sil_idx], cluster_ids[sil_idx])
-    sil_samples = silhouette_samples(latent_array[sil_idx], cluster_ids[sil_idx])
-    sil_per_cluster = {
-        k: sil_samples[cluster_ids[sil_idx] == k].mean()
-        for k in range(num_classes)
-    }
-
     print(f"\nClustering Accuracy (Hungarian): {accuracy:.2%}")
     print(f"Adjusted Rand Index (ARI):       {ari:.4f}  (1.0 = perfect, 0 = random)")
     print(f"Normalized Mutual Info (NMI):    {nmi:.4f}  (1.0 = perfect, 0 = no info)")
-    print(f"Silhouette Score (global):       {sil_global:.4f}  (1.0 = dense+separated, 0 = overlapping, -1 = wrong)")
-    print("\nPer-cluster silhouette:")
-    for k in range(num_classes):
-        print(f"  Cluster {k} ({id_to_label[cluster_to_label[k]]:<10}): {sil_per_cluster[k]:.4f}")
     print("\nPer-class accuracy:")
     for i, color in enumerate(unique_colors):
         class_mask = true_labels == i
@@ -424,6 +475,32 @@ if num_classes > 1:
     plt.savefig(_out_cm, dpi=300, bbox_inches='tight')
     print(f"\nSaved confusion matrix to: {_out_cm}")
     plt.show()
+else:
+    cluster_to_label = {k: 0 for k in range(num_classes)}
+    predicted_labels = cluster_ids.copy()
+    accuracy = ari = nmi = float('nan')
+    if num_classes == 1:
+        print("\n[Single cluster] Clustering metrics skipped (requires ≥2 clusters).")
+    else:
+        print(f"\n[K={num_classes} > n_classes={_n_true_classes}] "
+              "Hungarian matching skipped — silhouette still computed below.")
+
+# -- Silhouette (always computed when K > 1) ------------------------------
+if num_classes > 1:
+    sil_sample_size = min(5000, len(latent_array))
+    rng     = np.random.default_rng(42)
+    sil_idx = rng.choice(len(latent_array), size=sil_sample_size, replace=False)
+    sil_global  = silhouette_score(latent_array[sil_idx], cluster_ids[sil_idx])
+    sil_samples = silhouette_samples(latent_array[sil_idx], cluster_ids[sil_idx])
+    sil_per_cluster = {
+        k: sil_samples[cluster_ids[sil_idx] == k].mean()
+        for k in range(num_classes)
+    }
+
+    print(f"\nSilhouette Score (global):       {sil_global:.4f}  (1.0 = dense+separated, 0 = overlapping, -1 = wrong)")
+    print("\nPer-cluster silhouette:")
+    for k in range(num_classes):
+        print(f"  Cluster {k}: {sil_per_cluster[k]:.4f}")
 
     # -- Silhouette plot ---------------------------------------------------
     fig_sil, ax_sil = plt.subplots(figsize=(10, 6))
@@ -437,7 +514,7 @@ if num_classes > 1:
         ax_sil.fill_betweenx(np.arange(y_lower, y_upper), 0, vals,
                              alpha=0.7, color=cluster_palette[k])
         yticks.append((y_lower + y_upper) / 2)
-        ytick_labels.append(f"C{k} ({id_to_label[cluster_to_label[k]]})")
+        ytick_labels.append(f"Cluster {k}")
         y_lower = y_upper + 5
     ax_sil.set_yticks(yticks); ax_sil.set_yticklabels(ytick_labels)
     ax_sil.legend()
@@ -446,13 +523,8 @@ if num_classes > 1:
     plt.savefig(_out_sil, dpi=300, bbox_inches='tight')
     print(f"Saved silhouette plot to: {_out_sil}")
     plt.show()
-
 else:
-    # Single category — clustering metrics are undefined
-    cluster_to_label = {0: 0}
-    predicted_labels = cluster_ids.copy()
-    accuracy = ari = nmi = sil_global = float('nan')
-    print("\n[Single category] Clustering metrics skipped (requires ≥2 classes).")
+    sil_global = float('nan')
 
 # ============================================================================
 # VISUALIZATION — PCA & UMAP (ground truth colors + cluster overlay)
@@ -586,155 +658,411 @@ if args.aug_viz and aug_latent_array is not None:
     print(f"  Augmented— mean: {all_a.mean():.4f}  std: {all_a.std():.4f}  max: {all_a.max():.4f}")
 
 # ============================================================================
-# ANOMALY EVALUATION — Normal vs Anomaly distance histograms + ROC/PR metrics
+# ANOMALY EVALUATION — DeployViz-style comprehensive evaluation
 # Activated with --eval_anomaly.
-# Multi mode: uses MVTec test/good (normal) vs test/<defect> (anomaly) per category.
-# Single mode: uses training images as normal + --anomaly_dir as anomaly.
-# Distance metric: Euclidean distance to nearest K-Means cluster center.
+# Multi mode : MVTec test/good (normal) vs test/<defect_type> per category.
+#              Each defect subtype is kept separate for per-type AUROC.
+# Single mode: training images as normal + --anomaly_dir as anomaly.
+# Distance   : Euclidean distance to nearest K-Means cluster center.
+# Metrics    : per-category AUROC/AP/F1_max + pooled z-scored AUROC + PR.
 # ============================================================================
 if args.eval_anomaly:
-    # --- Build per-category {normal: [...], anomaly: [...]} path dicts ---
+
+    def _dist_to_nearest_kmeans(X):
+        diffs = X[:, None, :] - cluster_centers[None, :, :]
+        return np.linalg.norm(diffs, axis=-1).min(axis=1)
+
+    def _extract_features_for_eval(paths):
+        vecs = []
+        with torch.no_grad():
+            for p in paths:
+                img  = load_image(p).unsqueeze(0).to(device)
+                feat = extract_dino_features(img)
+                vecs.append(feat.cpu().numpy().flatten())
+        return np.vstack(vecs) if vecs else np.empty((0, latent_array.shape[1]))
+
+    # ------------------------------------------------------------------
+    # Build flat test arrays (same structure as DeployViz)
+    # ------------------------------------------------------------------
+    all_paths_ev      = []
+    all_category_ev   = []
+    all_split_ev      = []
+    all_is_anomaly_ev = []
+
+    ANOMALY_MARKERS = ['X', '^', 'D', 's', 'P', '*', 'v', '<', '>']
+
     if MODE == 'multi':
-        cat_test_data = {}
+        # Auto-discover anomaly subtypes per category
+        cat_anomaly_dirs = {}
         for cat, train_folder_path in category_folders.items():
-            cat_base     = os.path.dirname(os.path.dirname(train_folder_path))  # .../bottle
-            test_base    = os.path.join(cat_base, 'test')
+            cat_base  = os.path.dirname(os.path.dirname(train_folder_path))
+            test_base = os.path.join(cat_base, 'test')
             normal_paths = get_image_paths(os.path.join(test_base, 'good'))
-            anomaly_paths = []
+            all_paths_ev.extend(normal_paths)
+            all_category_ev.extend([cat] * len(normal_paths))
+            all_split_ev.extend(['normal'] * len(normal_paths))
+            all_is_anomaly_ev.extend([False] * len(normal_paths))
+
+            anom_dirs = {}
             if os.path.isdir(test_base):
-                for defect_dir in sorted(os.listdir(test_base)):
-                    full_path = os.path.join(test_base, defect_dir)
-                    if defect_dir != 'good' and os.path.isdir(full_path):
-                        anomaly_paths += get_image_paths(full_path)
-            cat_test_data[cat] = {'normal': normal_paths, 'anomaly': anomaly_paths}
+                for defect in sorted(os.listdir(test_base)):
+                    full = os.path.join(test_base, defect)
+                    if defect != 'good' and os.path.isdir(full):
+                        anom_paths = get_image_paths(full)
+                        anom_dirs[defect] = full
+                        all_paths_ev.extend(anom_paths)
+                        all_category_ev.extend([cat] * len(anom_paths))
+                        all_split_ev.extend([defect] * len(anom_paths))
+                        all_is_anomaly_ev.extend([True] * len(anom_paths))
+            cat_anomaly_dirs[cat] = anom_dirs
+
     else:  # single
         if not args.anomaly_dir:
             print("[eval_anomaly] Skipped: --anomaly_dir required in single mode.")
-            cat_test_data = None
+            args.eval_anomaly = False
         else:
-            cat_test_data = {
-                'dataset': {
-                    'normal':  train_images,
-                    'anomaly': get_image_paths(args.anomaly_dir),
-                }
-            }
+            normal_paths = train_images
+            anom_paths   = get_image_paths(args.anomaly_dir)
+            all_paths_ev.extend(normal_paths)
+            all_category_ev.extend(['dataset'] * len(normal_paths))
+            all_split_ev.extend(['normal'] * len(normal_paths))
+            all_is_anomaly_ev.extend([False] * len(normal_paths))
+            all_paths_ev.extend(anom_paths)
+            all_category_ev.extend(['dataset'] * len(anom_paths))
+            all_split_ev.extend(['anomaly'] * len(anom_paths))
+            all_is_anomaly_ev.extend([True] * len(anom_paths))
+            cat_anomaly_dirs = {'dataset': {'anomaly': args.anomaly_dir}}
 
-    if cat_test_data:
-        def _extract_features_for_eval(paths):
-            vecs = []
-            with torch.no_grad():
-                for p in paths:
-                    img  = load_image(p).unsqueeze(0).to(device)
-                    feat = extract_dino_features(img)
-                    vecs.append(feat.cpu().numpy().flatten())
-            return np.vstack(vecs) if vecs else np.empty((0, latent_array.shape[1]))
+if args.eval_anomaly:
+    all_category_ev   = np.array(all_category_ev)
+    all_split_ev      = np.array(all_split_ev)
+    all_is_anomaly_ev = np.array(all_is_anomaly_ev)
 
-        def _dist_to_nearest_kmeans(X):
-            diffs = X[:, None, :] - cluster_centers[None, :, :]
-            return np.linalg.norm(diffs, axis=-1).min(axis=1)
+    _eval_cache_file = f"{_model_stem}_{_cache_suffix}_eval_feats_cache.npz"
+    if os.path.exists(_eval_cache_file):
+        print(f"\n[eval_anomaly] Loading cached test features from: {_eval_cache_file}")
+        test_feats_ev = np.load(_eval_cache_file)['test_feats_ev']
+        print(f"Loaded {len(test_feats_ev)} cached test features.")
+    else:
+        print(f"\n[eval_anomaly] Extracting features for {len(all_paths_ev)} test images...")
+        test_feats_ev = _extract_features_for_eval(all_paths_ev)
+        np.savez(_eval_cache_file, test_feats_ev=test_feats_ev)
+        print(f"Saved test feature cache to: {_eval_cache_file}")
 
-        cats    = list(cat_test_data.keys())
-        n_cats  = len(cats)
-        fig_ae, axes_ae = plt.subplots(n_cats, 2,
-                                       figsize=(12, 4 * n_cats),
+    test_dists_ev  = _dist_to_nearest_kmeans(test_feats_ev)   # [N_test]
+    train_dists_ev = _dist_to_nearest_kmeans(latent_array)    # [N_train]
+
+    # ------------------------------------------------------------------
+    # Z-score normalize per category (for pooled cross-category metric)
+    # ------------------------------------------------------------------
+    eval_cats = list(dict.fromkeys(all_category_ev))   # preserve order, unique
+
+    cat_train_dists_ev = {}
+    cat_train_stats_ev = {}
+    for cat in eval_cats:
+        if MODE == 'multi':
+            cat_color = category_colors.get(cat)
+            cat_mask  = colors_arr == cat_color if cat_color else np.ones(len(latent_array), bool)
+        else:
+            cat_mask = np.ones(len(latent_array), bool)
+        d = train_dists_ev[cat_mask] if cat_mask.sum() else train_dists_ev
+        cat_train_dists_ev[cat] = d
+        cat_train_stats_ev[cat] = {'mean': d.mean(), 'std': max(d.std(), 1e-8)}
+
+    test_dists_norm_ev = np.empty_like(test_dists_ev)
+    for cat in eval_cats:
+        m = cat_train_stats_ev[cat]['mean']
+        s = cat_train_stats_ev[cat]['std']
+        mask = all_category_ev == cat
+        test_dists_norm_ev[mask] = (test_dists_ev[mask] - m) / s
+
+    # ------------------------------------------------------------------
+    # Per-anomaly-type histogram grid (4 columns, training/normal/anomaly)
+    # ------------------------------------------------------------------
+    anom_entries_ev = []
+    for cat in eval_cats:
+        for split_name in np.unique(all_split_ev[all_category_ev == cat]):
+            if split_name == 'normal':
+                continue
+            mask = (all_category_ev == cat) & (all_split_ev == split_name)
+            if mask.sum():
+                anom_entries_ev.append((cat, split_name, test_dists_ev[mask]))
+
+    cat_normal_dists_ev = {}
+    for cat in eval_cats:
+        mask = (all_category_ev == cat) & (~all_is_anomaly_ev)
+        if mask.sum():
+            cat_normal_dists_ev[cat] = test_dists_ev[mask]
+
+    _all_d_ev = np.concatenate([train_dists_ev, test_dists_ev])
+    _x_max_ev = np.percentile(_all_d_ev, 99) * 1.1
+    _bins_ev  = np.linspace(0, _x_max_ev, 40)
+
+    def _norm_hist_ev(dists, bins):
+        counts, edges = np.histogram(dists, bins=bins)
+        norm = counts / counts.max() if counts.max() > 0 else counts.astype(float)
+        return norm, edges
+
+    N_COLS_EV = 4
+    N_ROWS_EV = max(1, int(np.ceil(len(anom_entries_ev) / N_COLS_EV)))
+    fig_ev, axes_ev = plt.subplots(N_ROWS_EV, N_COLS_EV,
+                                   figsize=(5 * N_COLS_EV, 4 * N_ROWS_EV),
+                                   sharey=True)
+    fig_ev.suptitle(
+        "Score Distributions per Anomaly Type\n(Training · Normal · Anomaly)",
+        fontsize=14, fontweight='bold')
+    axes_ev_flat = np.array(axes_ev).flatten()
+
+    for i, (cat, anom_name, anom_d) in enumerate(anom_entries_ev):
+        ax = axes_ev_flat[i]
+        tr_d  = cat_train_dists_ev.get(cat, train_dists_ev)
+        nor_d = cat_normal_dists_ev.get(cat, np.array([0.0]))
+
+        tr_n,  _ = _norm_hist_ev(tr_d,    _bins_ev)
+        nor_n, _ = _norm_hist_ev(nor_d,   _bins_ev)
+        an_n,  _ = _norm_hist_ev(anom_d,  _bins_ev)
+
+        ax.bar(_bins_ev[:-1], tr_n,  width=np.diff(_bins_ev), align='edge',
+               color='gray', alpha=0.2, edgecolor='none', zorder=1)
+        ax.step(np.append(_bins_ev[:-1], _bins_ev[-1]), np.append(tr_n, 0),
+                color='gray', lw=1.2, where='post',
+                label=f'Training (n={len(tr_d)})', zorder=2)
+
+        ax.bar(_bins_ev[:-1], nor_n, width=np.diff(_bins_ev), align='edge',
+               color='mediumseagreen', alpha=0.45, edgecolor='none', zorder=3)
+        ax.step(np.append(_bins_ev[:-1], _bins_ev[-1]), np.append(nor_n, 0),
+                color='mediumseagreen', lw=1.5, where='post',
+                label=f'{cat} normal (n={len(nor_d)})', zorder=4)
+
+        ax.bar(_bins_ev[:-1], an_n,  width=np.diff(_bins_ev), align='edge',
+               color='tomato', alpha=0.55, edgecolor='none', zorder=5)
+        ax.step(np.append(_bins_ev[:-1], _bins_ev[-1]), np.append(an_n, 0),
+                color='tomato', lw=1.5, where='post',
+                label=f'{anom_name} (n={len(anom_d)})', zorder=6)
+
+        ax.set_title(f'{cat} — {anom_name}', fontsize=10, fontweight='bold')
+        ax.set_xlabel("Distance to nearest K-Means center", fontsize=8)
+        ax.set_ylabel("Density", fontsize=8)
+        ax.set_ylim(0, 1.05)
+        ax.legend(fontsize=7, loc='upper right')
+        ax.grid(True, alpha=0.3)
+
+    for j in range(len(anom_entries_ev), len(axes_ev_flat)):
+        axes_ev_flat[j].set_visible(False)
+
+    plt.tight_layout()
+    _out_dist_ev = f"{_model_stem}_{_cache_suffix}_AnomalyDistGrid.png"
+    plt.savefig(_out_dist_ev, dpi=300, bbox_inches='tight')
+    print(f"Saved: {_out_dist_ev}")
+    plt.show()
+
+    # ------------------------------------------------------------------
+    # Pooled ROC + PR curves (z-scored distances)
+    # ------------------------------------------------------------------
+    y_true_ev  = all_is_anomaly_ev.astype(int)
+    y_score_ev = test_dists_norm_ev
+
+    fpr_ev, tpr_ev, thresh_ev = roc_curve(y_true_ev, y_score_ev)
+    opt_thresh_ev = thresh_ev[np.argmax(tpr_ev - fpr_ev)]
+    auroc_ev = roc_auc_score(y_true_ev, y_score_ev)
+    auprc_ev = average_precision_score(y_true_ev, y_score_ev)
+    prec_ev, rec_ev, _ = precision_recall_curve(y_true_ev, y_score_ev)
+    f1_pooled_ev = float((2 * prec_ev * rec_ev / (prec_ev + rec_ev + 1e-8)).max())
+
+    # Per-category AUROC / AP / F1_max
+    per_cat_auroc_ev, per_cat_auprc_ev, per_cat_f1_ev = {}, {}, {}
+    for cat in eval_cats:
+        mask = all_category_ev == cat
+        if mask.sum() == 0 or y_true_ev[mask].sum() == 0:
+            continue
+        per_cat_auroc_ev[cat] = roc_auc_score(y_true_ev[mask], test_dists_ev[mask])
+        per_cat_auprc_ev[cat] = average_precision_score(y_true_ev[mask], test_dists_ev[mask])
+        _p, _r, _ = precision_recall_curve(y_true_ev[mask], test_dists_ev[mask])
+        per_cat_f1_ev[cat] = float((2 * _p * _r / (_p + _r + 1e-8)).max())
+
+    mean_auroc_ev = float(np.mean(list(per_cat_auroc_ev.values()))) if per_cat_auroc_ev else float('nan')
+    mean_auprc_ev = float(np.mean(list(per_cat_auprc_ev.values()))) if per_cat_auprc_ev else float('nan')
+    mean_f1_ev    = float(np.mean(list(per_cat_f1_ev.values())))    if per_cat_f1_ev    else float('nan')
+
+    fig_roc_ev, (ax_roc_ev, ax_pr_ev) = plt.subplots(1, 2, figsize=(12, 5))
+    fig_roc_ev.suptitle("ROC & Precision-Recall Curves (z-scored distances)",
+                        fontsize=13, fontweight='bold')
+
+    ax_roc_ev.plot(fpr_ev, tpr_ev, color='steelblue', lw=2,
+                   label=f'Pooled AUROC (z-scored) = {auroc_ev:.4f}')
+    ax_roc_ev.axhline(mean_auroc_ev, color='darkorange', lw=1.5, ls='--',
+                      label=f'Mean per-cat AUROC = {mean_auroc_ev:.4f}')
+    ax_roc_ev.plot([0, 1], [0, 1], 'k--', lw=1)
+    ax_roc_ev.set_xlabel("False Positive Rate"); ax_roc_ev.set_ylabel("True Positive Rate")
+    ax_roc_ev.set_title("ROC Curve"); ax_roc_ev.legend(fontsize=9); ax_roc_ev.grid(True, alpha=0.3)
+
+    ax_pr_ev.plot(rec_ev, prec_ev, color='tomato', lw=2,
+                  label=f'Pooled AUPRC (z-scored) = {auprc_ev:.4f}')
+    ax_pr_ev.axhline(mean_auprc_ev, color='darkorange', lw=1.5, ls='--',
+                     label=f'Mean per-cat AUPRC = {mean_auprc_ev:.4f}')
+    ax_pr_ev.set_xlabel("Recall"); ax_pr_ev.set_ylabel("Precision")
+    ax_pr_ev.set_title("Precision-Recall Curve"); ax_pr_ev.legend(fontsize=9); ax_pr_ev.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    _out_roc_ev = f"{_model_stem}_{_cache_suffix}_AnomalyROC.png"
+    plt.savefig(_out_roc_ev, dpi=300, bbox_inches='tight')
+    print(f"Saved: {_out_roc_ev}")
+    plt.show()
+
+    # ------------------------------------------------------------------
+    # Print summary table
+    # ------------------------------------------------------------------
+    print("\n" + "=" * 60)
+    print("EVALUATION — Overall")
+    print(f"  Mean AU-ROC  (avg of per-cat)  : {mean_auroc_ev:.4f}  ← primary metric")
+    print(f"  Mean AP      (avg of per-cat)  : {mean_auprc_ev:.4f}")
+    print(f"  Mean F1_max  (avg of per-cat)  : {mean_f1_ev:.4f}")
+    print(f"  Pooled AU-ROC (z-scored)       : {auroc_ev:.4f}")
+    print(f"  Pooled AP     (z-scored)       : {auprc_ev:.4f}")
+    print(f"  Pooled F1_max (z-scored)       : {f1_pooled_ev:.4f}")
+
+    print("\nPer-category AU-ROC / AP / F1_max:")
+    for cat in eval_cats:
+        if cat not in per_cat_auroc_ev:
+            continue
+        print(f"  {cat:<12}  AU-ROC={per_cat_auroc_ev[cat]:.4f}  "
+              f"AP={per_cat_auprc_ev[cat]:.4f}  F1_max={per_cat_f1_ev[cat]:.4f}")
+
+    print("\nPer-anomaly-type AUROC:")
+    for cat in eval_cats:
+        for split_name in np.unique(all_split_ev[all_category_ev == cat]):
+            if split_name == 'normal':
+                continue
+            mask = (all_category_ev == cat) & \
+                   ((all_split_ev == split_name) | (~all_is_anomaly_ev & (all_category_ev == cat)))
+            if mask.sum() == 0 or y_true_ev[mask].sum() == 0:
+                continue
+            a = roc_auc_score(y_true_ev[mask], test_dists_ev[mask])
+            print(f"  {cat}/{split_name:<20}  AUROC={a:.4f}")
+    print("=" * 60)
+
+    # ------------------------------------------------------------------
+    # Per-cluster evaluation (only when --K overrides natural n_classes)
+    # For each cluster k, score = d(x, center_k) — shows which cluster
+    # best separates normal from anomaly independently.
+    # ------------------------------------------------------------------
+    if args.K is not None and num_classes > _n_true_classes:
+        print(f"\n{'='*60}")
+        print(f"PER-CLUSTER EVALUATION (K={num_classes})")
+        print(f"  Each cluster shows only its assigned samples.")
+        print(f"{'='*60}")
+
+        # Assign each test image to its nearest cluster center
+        test_cluster_assign = np.argmin(
+            np.linalg.norm(test_feats_ev[:, None, :] - cluster_centers[None, :, :], axis=-1),
+            axis=1
+        )   # [N_test]  — values in 0..K-1
+
+        # d(x, center_k) for every test image and every k
+        test_dists_per_cluster = np.linalg.norm(
+            test_feats_ev[:, None, :] - cluster_centers[None, :, :], axis=-1
+        )   # [N_test, K]
+
+        N_COLS_CL = min(num_classes, 4)
+        N_ROWS_CL = int(np.ceil(num_classes / N_COLS_CL))
+        fig_cl, axes_cl = plt.subplots(N_ROWS_CL, N_COLS_CL,
+                                       figsize=(5 * N_COLS_CL, 4 * N_ROWS_CL),
                                        squeeze=False)
-        fig_ae.suptitle(
-            "Anomaly Evaluation — Distance Histogram & ROC Curve per Category",
-            fontsize=13, fontweight='bold')
+        fig_cl.suptitle(f"Per-Cluster Score Distributions (K={num_classes})\n"
+                        "Training assigned · Normal assigned · Anomaly by type",
+                        fontsize=13, fontweight='bold')
+        axes_cl_flat = axes_cl.flatten()
 
-        metrics_summary = {}
-        for i, cat in enumerate(cats):
-            norm_paths = cat_test_data[cat]['normal']
-            anom_paths = cat_test_data[cat]['anomaly']
-            print(f"\n[eval_anomaly] {cat}: {len(norm_paths)} normal, {len(anom_paths)} anomaly")
+        def _nh(d, b):
+            c, _ = np.histogram(d, bins=b)
+            return c / c.max() if c.max() > 0 else c.astype(float)
 
-            norm_feats = _extract_features_for_eval(norm_paths)
-            anom_feats = _extract_features_for_eval(anom_paths)
+        for k in range(num_classes):
+            ax = axes_cl_flat[k]
 
-            if len(norm_feats) == 0 or len(anom_feats) == 0:
-                print(f"  [eval_anomaly] Skipping {cat}: empty split.")
-                axes_ae[i, 0].set_visible(False)
-                axes_ae[i, 1].set_visible(False)
+            # Only samples assigned to cluster k
+            train_mask_k = cluster_ids == k
+            test_norm_k  = (~all_is_anomaly_ev) & (test_cluster_assign == k)
+            test_anom_k  =  all_is_anomaly_ev   & (test_cluster_assign == k)
+
+            tr_d  = test_dists_per_cluster[train_mask_k[: len(test_dists_per_cluster)], k] \
+                    if False else \
+                    np.linalg.norm(latent_array[train_mask_k] - cluster_centers[k], axis=-1)
+            nor_d = test_dists_per_cluster[test_norm_k, k]
+            an_d  = test_dists_per_cluster[test_anom_k, k]
+
+            if len(tr_d) == 0 and len(nor_d) == 0 and len(an_d) == 0:
+                axes_cl_flat[k].set_visible(False)
                 continue
 
-            norm_dists = _dist_to_nearest_kmeans(norm_feats)
-            anom_dists = _dist_to_nearest_kmeans(anom_feats)
+            _all_d_cl = np.concatenate([d for d in [tr_d, nor_d, an_d] if len(d)])
+            _x_max_cl = np.percentile(_all_d_cl, 99) * 1.1
+            _bins_cl  = np.linspace(0, _x_max_cl, 40)
 
-            scores = np.concatenate([norm_dists, anom_dists])
-            labels = np.concatenate([
-                np.zeros(len(norm_dists)),
-                np.ones(len(anom_dists))
-            ])
+            if len(tr_d):
+                ax.bar(_bins_cl[:-1], _nh(tr_d, _bins_cl), width=np.diff(_bins_cl),
+                       align='edge', color='gray', alpha=0.2, edgecolor='none')
+                ax.step(np.append(_bins_cl[:-1], _bins_cl[-1]),
+                        np.append(_nh(tr_d, _bins_cl), 0),
+                        color='gray', lw=1.2, where='post', label=f'Train (n={len(tr_d)})')
 
-            roc_auc    = roc_auc_score(labels, scores)
-            pr_auc     = average_precision_score(labels, scores)
-            fpr, tpr, thresh_roc = roc_curve(labels, scores)
-            # F1_max: maximum F1 over all thresholds (threshold-free, ref [58])
-            prec_pr, rec_pr, _ = precision_recall_curve(labels, scores)
-            _f1_arr = 2 * prec_pr * rec_pr / (prec_pr + rec_pr + 1e-8)
-            f1_max  = float(_f1_arr.max())
-            # Youden's J optimal threshold (for histogram annotation)
-            opt_thresh = thresh_roc[np.argmax(tpr - fpr)]
+            if len(nor_d):
+                ax.bar(_bins_cl[:-1], _nh(nor_d, _bins_cl), width=np.diff(_bins_cl),
+                       align='edge', color='mediumseagreen', alpha=0.45, edgecolor='none')
+                ax.step(np.append(_bins_cl[:-1], _bins_cl[-1]),
+                        np.append(_nh(nor_d, _bins_cl), 0),
+                        color='mediumseagreen', lw=1.5, where='post', label=f'Normal (n={len(nor_d)})')
 
-            metrics_summary[cat] = {
-                'ROC-AUC':       roc_auc,
-                'AP':            pr_auc,
-                'F1_max':        f1_max,
-                'Opt-Threshold': opt_thresh,
-                'N-normal':      len(norm_dists),
-                'N-anomaly':     len(anom_dists),
-            }
+            # Per-anomaly-type breakdown within this cluster
+            ANOM_COLORS = ['tomato','steelblue','darkorange','mediumpurple',
+                           'saddlebrown','deeppink','teal','gold','crimson','olive']
+            anom_types_k = np.unique(all_split_ev[test_anom_k])
+            for t_idx, atype in enumerate(anom_types_k):
+                mask_t = test_anom_k & (all_split_ev == atype)
+                d_t = test_dists_per_cluster[mask_t, k]
+                if len(d_t) == 0:
+                    continue
+                col = ANOM_COLORS[t_idx % len(ANOM_COLORS)]
+                ax.bar(_bins_cl[:-1], _nh(d_t, _bins_cl), width=np.diff(_bins_cl),
+                       align='edge', color=col, alpha=0.45, edgecolor='none')
+                ax.step(np.append(_bins_cl[:-1], _bins_cl[-1]),
+                        np.append(_nh(d_t, _bins_cl), 0),
+                        color=col, lw=1.5, where='post', label=f'{atype} (n={len(d_t)})')
 
-            # ---- Distance histogram ----
-            ax_h  = axes_ae[i, 0]
-            all_d = np.concatenate([norm_dists, anom_dists])
-            bins  = np.linspace(all_d.min(), all_d.max(), 40)
-            ax_h.hist(norm_dists, bins=bins, alpha=0.6, color='steelblue',
-                      density=True, label=f'Normal (n={len(norm_dists)})')
-            ax_h.hist(anom_dists, bins=bins, alpha=0.6, color='tomato',
-                      density=True, label=f'Anomaly (n={len(anom_dists)})')
-            ax_h.axvline(norm_dists.mean(), color='steelblue', ls='--', lw=1.5,
-                         label=f'Normal mean={norm_dists.mean():.3f}')
-            ax_h.axvline(anom_dists.mean(), color='tomato', ls='--', lw=1.5,
-                         label=f'Anomaly mean={anom_dists.mean():.3f}')
-            ax_h.axvline(opt_thresh, color='black', ls='-', lw=1.5,
-                         label=f'Threshold={opt_thresh:.3f}')
-            ax_h.set_title(f"{cat} — Distance Histogram  (F1_max={f1_max:.3f})",
-                           fontsize=11, fontweight='bold')
-            ax_h.set_xlabel("Distance to nearest K-Means center")
-            ax_h.set_ylabel("Density")
-            ax_h.legend(fontsize=8)
-            ax_h.grid(True, alpha=0.3)
+            # AUROC only if this cluster has both normal and anomaly test samples
+            y_k = all_is_anomaly_ev[test_cluster_assign == k].astype(int)
+            s_k = test_dists_per_cluster[test_cluster_assign == k, k]
+            if y_k.sum() > 0 and (1 - y_k).sum() > 0:
+                auroc_k = roc_auc_score(y_k, s_k)
+                auprc_k = average_precision_score(y_k, s_k)
+                ax.set_title(f'Cluster {k}  (train={train_mask_k.sum()})  '
+                             f'AUROC={auroc_k:.3f}  AP={auprc_k:.3f}',
+                             fontsize=9, fontweight='bold')
+                print(f"  Cluster {k}:  train={train_mask_k.sum()}  "
+                      f"normal={test_norm_k.sum()}  anomaly={test_anom_k.sum()}  "
+                      f"AUROC={auroc_k:.4f}  AP={auprc_k:.4f}")
+            else:
+                ax.set_title(f'Cluster {k}  (train={train_mask_k.sum()}, '
+                             f'normal={test_norm_k.sum()}, anomaly={test_anom_k.sum()})',
+                             fontsize=9, fontweight='bold')
+                print(f"  Cluster {k}:  train={train_mask_k.sum()}  "
+                      f"normal={test_norm_k.sum()}  anomaly={test_anom_k.sum()}  "
+                      f"AUROC=N/A (missing normal or anomaly samples)")
 
-            # ---- ROC curve ----
-            ax_r = axes_ae[i, 1]
-            ax_r.plot(fpr, tpr, color='royalblue', lw=2,
-                      label=f'AU-ROC = {roc_auc:.4f}')
-            ax_r.plot([0, 1], [0, 1], 'k--', lw=1)
-            ax_r.set_title(f"{cat} — ROC Curve  (AP={pr_auc:.4f}  F1_max={f1_max:.4f})",
-                           fontsize=11, fontweight='bold')
-            ax_r.set_xlabel("False Positive Rate")
-            ax_r.set_ylabel("True Positive Rate")
-            ax_r.legend(fontsize=9)
-            ax_r.grid(True, alpha=0.3)
-            ax_r.set_xlim(0, 1); ax_r.set_ylim(0, 1.05)
+            ax.set_xlabel("Distance to center k", fontsize=8)
+            ax.set_ylabel("Density", fontsize=8)
+            ax.set_ylim(0, 1.05)
+            ax.legend(fontsize=7, loc='upper right')
+            ax.grid(True, alpha=0.3)
+
+        for j in range(num_classes, len(axes_cl_flat)):
+            axes_cl_flat[j].set_visible(False)
 
         plt.tight_layout()
-        _out_ae = f"{_model_stem}_{_cache_suffix}_AnomalyEval.png"
-        plt.savefig(_out_ae, dpi=300, bbox_inches='tight')
-        print(f"\nSaved: {_out_ae}")
+        _out_cl = f"{_model_stem}_{_cache_suffix}_PerClusterEval.png"
+        plt.savefig(_out_cl, dpi=300, bbox_inches='tight')
+        print(f"Saved: {_out_cl}")
         plt.show()
-
-        if metrics_summary:
-            print("\n" + "=" * 76)
-            print(f"{'Category':<20} {'AU-ROC':>9} {'AP':>9} "
-                  f"{'F1_max':>9} {'Threshold':>12} {'N-norm':>8} {'N-anom':>8}")
-            print("-" * 76)
-            for cat, m in metrics_summary.items():
-                print(f"{cat:<20} {m['ROC-AUC']:>9.4f} {m['AP']:>9.4f} "
-                      f"{m['F1_max']:>9.4f} {m['Opt-Threshold']:>12.4f} "
-                      f"{m['N-normal']:>8} {m['N-anomaly']:>8}")
-            print("=" * 76)
 
 # ============================================================================
 # SUMMARY

@@ -51,22 +51,23 @@ os.makedirs(args.out_dir, exist_ok=True)
 # ARCHITECTURE  (must match training)
 # ==============================================================================
 PATCH_SIZE  = 14
-IMG_SIZE    = 224
-NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 256
+IMG_SIZE    = 518
+NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 1369
+DINO_DIM    = 1024
 
 
-class PatchProjector(nn.Module):
-    def __init__(self, in_dim=DINO_DIM, latent_dim=128):
+class CLSProjector(nn.Module):
+    def __init__(self, in_dim=DINO_DIM, latent_dim=DINO_DIM):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(in_dim, 256),
+            nn.Linear(in_dim, in_dim),
             nn.GELU(),
-            nn.LayerNorm(256),
-            nn.Linear(256, latent_dim),
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, latent_dim),
         )
 
     def forward(self, x):
-        return self.net(x)
+        return self.net(x)   # [B, latent_dim]
 
 
 # ==============================================================================
@@ -113,11 +114,11 @@ ckpt      = torch.load(args.model_path, map_location=device, weights_only=False)
 cfg        = ckpt['config']
 K          = cfg['K']
 LATENT_DIM = cfg['LATENT_DIM']
-DINO_DIM   = cfg.get('DINO_DIM',   384)
-TIMM_MODEL = cfg.get('TIMM_MODEL', 'vit_small_patch14_dinov2.lvd142m')
+DINO_DIM   = cfg.get('DINO_DIM',   1024)
+TIMM_MODEL = cfg.get('TIMM_MODEL', 'vit_large_patch14_dinov2.lvd142m')
 KAPPA      = args.kappa   # can override at eval time
 
-centers_t = torch.tensor(ckpt['centers'], dtype=torch.float32, device=device)  # [P, K, d]
+centers_t = torch.tensor(ckpt['centers'], dtype=torch.float32, device=device)  # [K, d]
 print(f"  K={K}  latent_dim={LATENT_DIM}  dino_dim={DINO_DIM}  kappa={KAPPA}")
 print(f"  Centers shape: {centers_t.shape}")
 
@@ -130,8 +131,8 @@ for p in dino_model.parameters():
     p.requires_grad_(False)
 print("DINOv2 loaded and frozen.")
 
-projector = PatchProjector(DINO_DIM, LATENT_DIM).to(device)
-projector.load_state_dict(ckpt['projector'])
+projector = CLSProjector(DINO_DIM, LATENT_DIM).to(device)
+projector.load_state_dict(ckpt['cls_projector'])
 projector.eval()
 print("Projector loaded.")
 
@@ -153,20 +154,15 @@ def score_dataset(folder, label_value):
     all_scores = []
 
     for dino_input, _ in loader:
-        dino_input  = dino_input.to(device)
-        feats       = dino_model.forward_features(dino_input)
-        patch_feats = feats[:, 1:, :].contiguous()           # [B, P, 384]
-        B           = patch_feats.shape[0]
+        dino_input = dino_input.to(device)
+        feats      = dino_model.forward_features(dino_input)
+        cls_feat   = feats[:, 0, :].contiguous()             # [B, D]
 
-        z = projector(patch_feats.reshape(B * NUM_PATCHES, -1)).reshape(B, NUM_PATCHES, -1)  # [B, P, d]
+        z_cls  = projector(cls_feat)                         # [B, d]
 
-        # Distance to nearest center at each patch position: [B, P, K] -> [B, P]
-        dists  = (z.unsqueeze(2) - centers_t.unsqueeze(0)).norm(dim=-1)
-        m_p, _ = dists.min(dim=-1)   # [B, P]
-
-        # Top-kappa mean
-        top_k, _ = m_p.topk(KAPPA, dim=-1)
-        scores    = top_k.mean(dim=-1).cpu().numpy()
+        # Distance to nearest cluster center: [B, K] -> [B]
+        dists  = (z_cls.unsqueeze(1) - centers_t.unsqueeze(0)).norm(dim=-1)
+        scores = dists.min(dim=-1).values.cpu().numpy()
         all_scores.append(scores)
 
     all_scores = np.concatenate(all_scores)
@@ -211,9 +207,9 @@ fig, ax = plt.subplots(figsize=(10, 5))
 ax.hist(normal_scores, bins=50, alpha=0.7, color='steelblue', label='Normal')
 if has_anomaly:
     ax.hist(anomaly_scores, bins=50, alpha=0.7, color='tomato', label='Anomaly')
-ax.set_xlabel('Anomaly Score (top-κ mean patch distance)')
+ax.set_xlabel('Anomaly Score (CLS distance to nearest center)')
 ax.set_ylabel('Count')
-ax.set_title(f'PatchSVDD Score Distribution  (κ={KAPPA}, K={K})', fontweight='bold')
+ax.set_title(f'PatchSVDD Score Distribution  (K={K})', fontweight='bold')
 ax.legend()
 ax.grid(True, alpha=0.3)
 plt.tight_layout()
@@ -266,10 +262,9 @@ def get_latents_sample(folder, max_images=100):
         img = Image.open(p).convert('RGB')
         x   = dino_transform(img).unsqueeze(0).to(device)
         f   = dino_model.forward_features(x)
-        pf  = f[:, 1:, :].contiguous()
-        z   = projector(pf.reshape(NUM_PATCHES, -1))   # [P, d]
+        z   = projector(f[:, 0, :])   # [1, d]
         latents.append(z.cpu().numpy())
-    return np.vstack(latents)   # [N*P, d]
+    return np.vstack(latents)   # [N, d]
 
 normal_latents  = get_latents_sample(args.normal_dir, max_images=50)
 normal_pca_labels = np.zeros(len(normal_latents))
@@ -288,13 +283,13 @@ pts_2d = pca.fit_transform(all_latents)
 
 fig, ax = plt.subplots(figsize=(9, 7))
 ax.scatter(pts_2d[pca_labels == 0, 0], pts_2d[pca_labels == 0, 1],
-           c='steelblue', alpha=0.3, s=5, label='Normal patches')
+           c='steelblue', alpha=0.3, s=5, label='Normal images')
 if has_anomaly:
     ax.scatter(pts_2d[pca_labels == 1, 0], pts_2d[pca_labels == 1, 1],
-               c='tomato', alpha=0.5, s=8, label='Anomaly patches')
+               c='tomato', alpha=0.5, s=8, label='Anomaly images')
 
 # Plot cluster centers projected to PCA space
-centers_np = ckpt['centers'].reshape(-1, LATENT_DIM)   # [P*K, d]
+centers_np = ckpt['centers']   # [K, d]
 centers_2d = pca.transform(centers_np)
 ax.scatter(centers_2d[:, 0], centers_2d[:, 1],
            c='black', marker='x', s=15, alpha=0.4, label='Cluster centers')

@@ -10,11 +10,11 @@
 #SBATCH --output=/n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/logs_all_classes/PatchSVDD_MVTec_%A_%a.out
 #SBATCH --error=/n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/logs_all_classes/PatchSVDD_MVTec_%A_%a.err
 #SBATCH --partition=seas_gpu
-#SBATCH --gres=gpu:2
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=50G
-#SBATCH --time=5:00:00
-#SBATCH --array=0-0           # 1 * 1 * 1 * 1 * 1 * 1 * 1 = 1 combination (0-indexed)
+#SBATCH --gres=gpu:3
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=160G
+#SBATCH --time=16:00:00
+#SBATCH --array=0-47          # 1 * 4 * 3 * 2 * 1 * 2 = 48 combinations (0-indexed)
 #SBATCH --mail-type=BEGIN,END,FAIL
 #SBATCH --mail-user=eguzman@g.harvard.edu
 
@@ -22,17 +22,17 @@
 # Parameter grids — edit these to change the sweep
 # ==============================================================================
 BACKBONE_VALS=(vitl14) #(vits14 vitb14 vitl14 vitg14)
-K_VALS=(15)
-NU_VALS=(0.2) #(0.05 0.1 0.2)
-ETA_VALS=(0.1) #(0.1 0.25)
+K_VALS=(15 30 60 120)
+NU_VALS=(0.05 0.1 0.2)
+ETA_VALS=(0.1 0.25)
 AUG_COPIES_VALS=(0.2)
-AUG_STRENGTH_VALS=(strong)
+AUG_STRENGTH_VALS=(defect strong)
 
 # If you add values, update --array and N_* accordingly
-N_BB=${#BACKBONE_VALS[@]}                # 4
-N_K=${#K_VALS[@]}                        # 1
+N_BB=${#BACKBONE_VALS[@]}                # 1
+N_K=${#K_VALS[@]}                        # 4
 N_NU=${#NU_VALS[@]}                      # 3
-N_ETA=${#ETA_VALS[@]}                    # 3
+N_ETA=${#ETA_VALS[@]}                    # 2
 N_AUG_COPIES=${#AUG_COPIES_VALS[@]}
 N_AUG_STRENGTH=${#AUG_STRENGTH_VALS[@]}
 

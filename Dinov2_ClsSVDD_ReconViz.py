@@ -58,8 +58,8 @@ os.makedirs(args.out_dir, exist_ok=True)
 # ARCHITECTURE  (must match training)
 # ==============================================================================
 PATCH_SIZE  = 14
-IMG_SIZE    = 224
-NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 256
+IMG_SIZE    = 518
+NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 1369
 PATCH_DIM   = 3 * PATCH_SIZE * PATCH_SIZE     # 588
 
 
@@ -73,37 +73,32 @@ class CLSProjector(nn.Module):
     def forward(self, x): return self.net(x)
 
 
-class PatchProjector(nn.Module):
-    def __init__(self, in_dim, latent_dim):
+class PatchMLPDecoder(nn.Module):
+    """Per-patch MLP decoder: [B, N, D] → [B, 3, IMG_SIZE, IMG_SIZE].
+    Matches PatchMLPDecoder in Dinov2_PatchSVDD.py (training script)."""
+    def __init__(self, latent_dim=1024, patch_size=PATCH_SIZE, img_size=IMG_SIZE):
         super().__init__()
+        self.patch_size = patch_size
+        self.grid       = img_size // patch_size
+        out_dim         = 3 * patch_size * patch_size   # 588
+
         self.net = nn.Sequential(
-            nn.Linear(in_dim, in_dim), nn.GELU(), nn.LayerNorm(in_dim),
-            nn.Linear(in_dim, latent_dim),
-        )
-    def forward(self, x): return self.net(x)
-
-
-class PatchDecoder(nn.Module):
-    """Convolutional decoder (AnoViT-style): [B, N, latent_dim] → [B, 3, IMG_SIZE, IMG_SIZE]."""
-    def __init__(self, latent_dim, img_size=IMG_SIZE, patch_size=PATCH_SIZE):
-        super().__init__()
-        self.grid = img_size // patch_size   # 16
-        self.decoder = nn.Sequential(
-            nn.ConvTranspose2d(latent_dim, 256, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(256), nn.ReLU(inplace=True),
-            nn.ConvTranspose2d(256, 128, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
-            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(64), nn.ReLU(inplace=True),
-            nn.Upsample(size=img_size, mode='bilinear', align_corners=False),
-            nn.Conv2d(64, 3, kernel_size=3, padding=1),
+            nn.Linear(latent_dim, latent_dim),
+            nn.GELU(),
+            nn.Linear(latent_dim, latent_dim),
+            nn.GELU(),
+            nn.Linear(latent_dim, out_dim),
             nn.Sigmoid(),
         )
 
     def forward(self, z):
-        B, _, D = z.shape
-        x = z.permute(0, 2, 1).reshape(B, D, self.grid, self.grid)
-        return self.decoder(x)   # [B, 3, img_size, img_size]
+        B, N, _ = z.shape
+        patches = self.net(z)                                              # [B, N, 588]
+        patches = patches.view(B, self.grid, self.grid,
+                               3, self.patch_size, self.patch_size)        # [B, g, g, 3, 14, 14]
+        img = patches.permute(0, 3, 1, 4, 2, 5).reshape(
+            B, 3, self.grid * self.patch_size, self.grid * self.patch_size)  # [B, 3, H, W]
+        return img
 
 
 # ==============================================================================
@@ -121,11 +116,11 @@ print(f"Loading model: {args.model_path}")
 ckpt       = torch.load(args.model_path, map_location=device, weights_only=False)
 cfg        = ckpt['config']
 LATENT_DIM = cfg['LATENT_DIM']
-DINO_DIM   = cfg.get('DINO_DIM', 256)   # default: vits14
+DINO_DIM   = cfg.get('DINO_DIM', 1024)   # default: vitl14
 TIMM_MODEL = cfg.get('TIMM_MODEL', 'vit_small_patch14_dinov2.lvd142m')
 
 cls_projector = CLSProjector(DINO_DIM, LATENT_DIM).to(device)
-patch_decoder = PatchDecoder(DINO_DIM).to(device)
+patch_decoder = PatchMLPDecoder(latent_dim=DINO_DIM).to(device)
 
 cls_projector.load_state_dict(ckpt['cls_projector'])
 patch_decoder.load_state_dict(ckpt['patch_decoder'])
@@ -302,8 +297,10 @@ for i, r in enumerate(results):
     # Reconstruction
     axes[i, 1].imshow(r['recon'])
 
-    # Error heatmap (normalised across all images)
-    im = axes[i, 2].imshow(r['error_map'], cmap='hot', vmin=vmin, vmax=vmax)
+    # Error heatmap — per-image normalised, jet colormap (blue=normal, red=anomalous)
+    e = r['error_map']
+    e_norm = (e - e.min()) / (e.max() - e.min() + 1e-8)
+    im = axes[i, 2].imshow(e_norm, cmap='jet', vmin=0, vmax=1)
 
     # Predicted mask
     score_str = ''
@@ -323,7 +320,7 @@ for i, r in enumerate(results):
         axes[i, j].axis('off')
 
 # Shared colorbar for error maps
-fig.colorbar(im, ax=axes[:, 2], fraction=0.03, pad=0.04, label='Per-patch MSE')
+fig.colorbar(im, ax=axes[:, 2], fraction=0.03, pad=0.04, label='Reconstruction Error (per-image norm)')
 
 fig.suptitle('Patch Reconstruction Error vs Ground Truth Mask', fontsize=13, fontweight='bold', y=1.01)
 plt.tight_layout()
@@ -350,16 +347,17 @@ for i, r in enumerate(results):
     axes[i, 0].set_ylabel(r['stem'], fontsize=8)
     axes[i, 0].axis('off')
 
-    # Right: original blended with error heatmap
-    norm_err = (r['error_map'] - vmin) / (vmax - vmin + 1e-8)
-    heat_rgb = cm.hot(norm_err)[..., :3]          # [224, 224, 3]
-    blend    = 0.55 * r['original'] + 0.45 * heat_rgb
+    # Right: error heatmap (jet, per-image norm) overlaid on original
+    e = r['error_map']
+    e_norm   = (e - e.min()) / (e.max() - e.min() + 1e-8)
+    heat_rgb = cm.jet(e_norm)[..., :3]            # [224, 224, 3]
+    blend    = 0.5 * r['original'] + 0.5 * heat_rgb
     axes[i, 1].imshow(np.clip(blend, 0, 1))
     if r['gt_mask'] is not None:
-        axes[i, 1].contour(r['gt_mask'], levels=[0.5], colors='cyan', linewidths=1.5)
+        axes[i, 1].contour(r['gt_mask'], levels=[0.5], colors='white', linewidths=1.5)
     axes[i, 1].axis('off')
 
-fig.suptitle('Error Overlay (hot) + GT Contour (cyan)', fontsize=13, fontweight='bold', y=1.01)
+fig.suptitle('Error Overlay (jet) + GT Contour (white)', fontsize=13, fontweight='bold', y=1.01)
 plt.tight_layout()
 overlay_path = os.path.join(args.out_dir, 'error_overlay.png')
 plt.savefig(overlay_path, dpi=200, bbox_inches='tight')

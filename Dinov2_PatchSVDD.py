@@ -15,7 +15,7 @@ Phases:
   Inference         — Anomaly score = distance from CLS latent to nearest cluster center
 
 Architecture:
-  backbone (frozen) : DINOv2  →  CLS token [B, 1, D]  +  patch tokens [B, 256, D]
+  backbone (frozen) : DINOv2  →  CLS token [B, 1, D]  +  patch tokens [B, 1369, D]
   CLSProjector      : Linear + GELU + LN + Linear  →  [B, dino_dim]         (SVDD target)
   PatchProjector    : Linear + GELU + LN + Linear  →  [B, 256, patch_latent_dim]
   PatchDecoder      : MLP  →  reconstructed 14×14×3 image patches
@@ -28,13 +28,69 @@ Why the projector matters:
 """
 
 import os
+import math as _math
+import random as _random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 from torchvision import transforms
+
+# ============================================================================
+# DEFECT AUGMENTATIONS (scratches, stains, blur patches)
+# ============================================================================
+
+def _add_scratches(img, n=3):
+    draw = ImageDraw.Draw(img)
+    w, h = img.size
+    for _ in range(n):
+        x0, y0    = _random.randint(0, w), _random.randint(0, h)
+        length    = _random.randint(w // 4, w // 2)
+        angle     = _random.uniform(0, _math.pi)
+        x1        = int(x0 + length * _math.cos(angle))
+        y1        = int(y0 + length * _math.sin(angle))
+        brightness = _random.randint(160, 255)
+        draw.line([(x0, y0), (x1, y1)], fill=(brightness, brightness, brightness),
+                  width=_random.randint(1, 5))
+    return img
+
+def _add_stains(img, n=2):
+    overlay = img.copy()
+    draw    = ImageDraw.Draw(overlay)
+    w, h    = img.size
+    for _ in range(n):
+        cx, cy = _random.randint(0, w), _random.randint(0, h)
+        rx = _random.randint(w // 8, w // 3)
+        ry = _random.randint(h // 8, h // 3)
+        r  = _random.randint(60, 180)
+        g  = _random.randint(40, 130)
+        b  = _random.randint(10, 80)
+        draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(r, g, b))
+    return Image.blend(img, overlay, _random.uniform(0.3, 0.6))
+
+def _add_blur_patches(img, n=2):
+    w, h = img.size
+    for _ in range(n):
+        pw = _random.randint(w // 5, w // 2)
+        ph = _random.randint(h // 5, h // 2)
+        x0 = _random.randint(0, w - pw)
+        y0 = _random.randint(0, h - ph)
+        patch = img.crop((x0, y0, x0 + pw, y0 + ph))
+        patch = patch.filter(ImageFilter.GaussianBlur(radius=_random.randint(8, 20)))
+        img.paste(patch, (x0, y0))
+    return img
+
+def apply_defect_aug(img):
+    """Apply a random mix of scratch / stain / blur-patch defects to a PIL image."""
+    if _random.random() < 0.8:
+        img = _add_scratches(img, n=_random.randint(2, 6))
+    if _random.random() < 0.7:
+        img = _add_stains(img, n=_random.randint(1, 4))
+    if _random.random() < 0.8:
+        img = _add_blur_patches(img, n=_random.randint(1, 3))
+    return img
 from sklearn.cluster import KMeans
 from sklearn.metrics import roc_auc_score, average_precision_score, precision_recall_curve
 import timm
@@ -46,7 +102,7 @@ import wandb
 PATCH_SIZE  = 14
 IMG_SIZE    = 518
 NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2   # 1369  (37×37 grid, native DINOv2 resolution)
-DINO_DIM    = 384                              # dinov2_vits14 patch token dim
+DINO_DIM    = 1024                             # dinov2_vitl14 patch token dim
 
 # ============================================================================
 # ARCHITECTURE
@@ -158,6 +214,18 @@ class CLSProjector(nn.Module):
 
 
 # ============================================================================
+# DINO WRAPPER — exposes forward_features via forward() for DataParallel support
+# ============================================================================
+class DINOWrapper(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        return self.model.forward_features(x)
+
+
+# ============================================================================
 # DATASET
 # ============================================================================
 class PatchDataset(Dataset):
@@ -167,8 +235,9 @@ class PatchDataset(Dataset):
     aug_copies  : fraction of extra augmented images appended to the dataset.
                   e.g. 0.2 → adds 20% more images drawn (with replacement) from the
                   original set and augmented on-the-fly.
-    aug_strength: 'weak' (flip + mild colour jitter) or
-                  'strong' (flip + rotate + strong colour jitter + grayscale).
+    aug_strength: 'weak' (flip + mild colour jitter),
+                  'strong' (flip + rotate + strong colour jitter + grayscale), or
+                  'defect' (scratches + stains + blur patches on PIL image).
 
     Augmented samples always return their *original* index so that Phase-1
     cluster assignments (computed on the un-augmented set) remain valid.
@@ -190,7 +259,11 @@ class PatchDataset(Dataset):
         self.aug_orig_indices = rng.integers(0, self.n_orig, size=n_aug).tolist() if n_aug > 0 else []
 
         if n_aug > 0:
-            if aug_strength == 'strong':
+            if aug_strength == 'defect':
+                self.aug_t     = None
+                self.pil_aug   = apply_defect_aug
+            elif aug_strength == 'strong':
+                self.pil_aug   = None
                 self.aug_t = transforms.Compose([
                     transforms.RandomHorizontalFlip(),
                     transforms.RandomVerticalFlip(),
@@ -199,12 +272,14 @@ class PatchDataset(Dataset):
                     transforms.RandomGrayscale(p=0.1),
                 ])
             else:  # weak
+                self.pil_aug   = None
                 self.aug_t = transforms.Compose([
                     transforms.RandomHorizontalFlip(),
                     transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
                 ])
         else:
-            self.aug_t = None
+            self.aug_t   = None
+            self.pil_aug = None
 
     def __len__(self):
         return self.n_orig + len(self.aug_orig_indices)
@@ -218,7 +293,9 @@ class PatchDataset(Dataset):
             orig_idx = self.aug_orig_indices[idx - self.n_orig]
             path     = self.image_paths[orig_idx]
             augment  = True
-        img     = Image.open(path).convert('RGB')
+        img = Image.open(path).convert('RGB')
+        if augment and self.pil_aug is not None:
+            img = self.pil_aug(img)
         img_raw = self.to_tensor(img)
         if augment and self.aug_t is not None:
             img_raw = self.aug_t(img_raw)
@@ -238,10 +315,86 @@ def get_backbone_features(dino_model, dino_input, device):
       patch_tokens : [B, P, D] — per-patch spatial features
     """
     with torch.no_grad():
-        feats = dino_model.forward_features(dino_input.to(device))
+        feats = dino_model(dino_input.to(device))
     cls_token    = feats[:, 0, :].detach()    # [B, D]
     patch_tokens = feats[:, 1:, :].detach()   # [B, P, D]
     return cls_token, patch_tokens
+
+
+def precompute_features(dino_model, dataset, device, batch_size=64):
+    """
+    Run every sample in dataset through the frozen backbone exactly once,
+    materialising any augmentations in the process.
+
+    Returns a PrecomputedDataset whose __getitem__ yields
+      (img_raw, cls_feat, patch_feat, orig_idx)
+    so training loops never need to touch the backbone again.
+
+    Original (non-augmented) img_raws are NOT stored in memory — they are
+    loaded lazily from disk in PrecomputedDataset.__getitem__, saving ~14 GB
+    of RAM for vitl14 on all 15 MVTec categories.  Augmented img_raws ARE
+    stored because their stochastic augmentation must stay consistent with
+    the cached patch_feats that were computed from the same tensor.
+    """
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False,
+                        num_workers=4, pin_memory=True)
+    all_aug_img, all_cls, all_patch, all_idx = [], [], [], []
+    n_orig = dataset.n_orig
+    offset = 0
+    print(f"  Pre-computing features for {len(dataset)} samples …")
+    with torch.no_grad():
+        for img_raw, dino_input, orig_idx in loader:
+            bsz = img_raw.shape[0]
+            cls_feat, patch_feat = get_backbone_features(dino_model, dino_input, device)
+            # Collect img_raw only for augmented samples (global index >= n_orig)
+            aug_start = max(0, n_orig - offset)
+            if offset + bsz > n_orig:
+                all_aug_img.append(img_raw[aug_start:].cpu())
+            all_cls.append(cls_feat.cpu())
+            all_patch.append(patch_feat.cpu())
+            all_idx.append(orig_idx)
+            offset += bsz
+
+    aug_img_raws = torch.cat(all_aug_img) if all_aug_img else torch.empty(0)
+    cls_feats    = torch.cat(all_cls)
+    patch_feats  = torch.cat(all_patch)
+    orig_indices = torch.cat(all_idx)
+
+    gb = lambda t: t.element_size() * t.numel() / 1e9
+    n_aug = len(aug_img_raws) if aug_img_raws.numel() > 0 else 0
+    print(f"  cls_feats:    {tuple(cls_feats.shape)}  {gb(cls_feats):.2f} GB")
+    print(f"  patch_feats:  {tuple(patch_feats.shape)}  {gb(patch_feats):.2f} GB")
+    print(f"  aug_img_raws: {n_aug} tensors cached  {gb(aug_img_raws):.2f} GB"
+          f"  ({n_orig} originals loaded lazily from disk)")
+    return PrecomputedDataset(dataset, cls_feats, patch_feats, orig_indices, aug_img_raws)
+
+
+class PrecomputedDataset(Dataset):
+    """In-memory backbone features with lazy img_raw loading for originals.
+
+    __getitem__ returns (img_raw, cls_feat, patch_feat, orig_idx).
+    cls_feats and patch_feats are in RAM for fast training.
+    Original img_raws are loaded from disk on each access to save ~14 GB.
+    Augmented img_raws are kept in RAM to stay consistent with cached features.
+    """
+    def __init__(self, patch_dataset, cls_feats, patch_feats, orig_indices, aug_img_raws):
+        self.image_paths  = patch_dataset.image_paths
+        self.n_orig       = patch_dataset.n_orig
+        self.to_tensor    = patch_dataset.to_tensor
+        self.aug_img_raws = aug_img_raws   # [n_aug, 3, H, W] — augmented samples only
+        self.cls_feats    = cls_feats
+        self.patch_feats  = patch_feats
+        self.orig_indices = orig_indices
+
+    def __len__(self):
+        return len(self.orig_indices)
+
+    def __getitem__(self, idx):
+        if idx < self.n_orig:
+            img_raw = self.to_tensor(Image.open(self.image_paths[idx]).convert('RGB'))
+        else:
+            img_raw = self.aug_img_raws[idx - self.n_orig]
+        return (img_raw, self.cls_feats[idx], self.patch_feats[idx], self.orig_indices[idx])
 
 
 def ssim_loss(pred, target, window_size=5):
@@ -268,7 +421,7 @@ def ssim_loss(pred, target, window_size=5):
 # ============================================================================
 # PHASE 0 — PRETRAIN AUTOENCODER
 # ============================================================================
-def pretrain_autoencoder(dino_model, cls_projector,
+def pretrain_autoencoder(cls_projector,
                          patch_decoder, loader,
                          epochs, lr, lambda_ssim, device, step_offset=0):
     """
@@ -289,9 +442,10 @@ def pretrain_autoencoder(dino_model, cls_projector,
 
     for epoch in range(epochs):
         cls_total = patch_total = 0.0
-        for img_raw, dino_input, _ in loader:
-            img_raw                  = img_raw.to(device)
-            cls_feat, patch_feats    = get_backbone_features(dino_model, dino_input, device)
+        for img_raw, cls_feat, patch_feats, _ in loader:
+            img_raw      = img_raw.to(device)
+            cls_feat     = cls_feat.to(device)
+            patch_feats  = patch_feats.to(device)
 
             # CLS branch — project stays in backbone space; minimise drift from cls_feat
             z_cls    = cls_projector(cls_feat)           # [B, dino_dim]
@@ -324,7 +478,7 @@ def pretrain_autoencoder(dino_model, cls_projector,
 # ============================================================================
 # PHASE 1 — INITIALIZATION
 # ============================================================================
-def initialize_svdd(dino_model, cls_projector, init_loader, K, nu, eta, device):
+def initialize_svdd(cls_projector, init_loader, K, nu, eta, device):
     """
     Collect CLS projected features from all training images, then run a single
     K-Means to find cluster centers and initial radii.
@@ -341,8 +495,8 @@ def initialize_svdd(dino_model, cls_projector, init_loader, K, nu, eta, device):
     print("="*60)
 
     all_cls, all_idx = [], []
-    for _, dino_input, idx in init_loader:
-        cls_feat, _ = get_backbone_features(dino_model, dino_input, device)  # [B, D]
+    for _, cls_feat, _, idx in init_loader:
+        cls_feat = cls_feat.to(device)
         with torch.no_grad():
             z_cls = cls_projector(cls_feat)   # [B, d]
         all_cls.append(z_cls.cpu().numpy())
@@ -410,10 +564,11 @@ def train_svdd(dino_model, cls_projector, patch_decoder, loader,
 
         svdd_sum = recon_sum = 0.0
         trimmed_samples = total_samples = 0
-        for img_raw, dino_input, idx in loader:
-            img_raw                = img_raw.to(device)
-            B                      = img_raw.shape[0]
-            cls_feat, patch_feats  = get_backbone_features(dino_model, dino_input, device)
+        for img_raw, cls_feat, patch_feats, idx in loader:
+            img_raw     = img_raw.to(device)
+            cls_feat    = cls_feat.to(device)
+            patch_feats = patch_feats.to(device)
+            B           = img_raw.shape[0]
 
             # CLS SVDD — gradients flow into cls_projector
             z_cls = cls_projector(cls_feat)                                            # [B, d]
@@ -684,7 +839,7 @@ def evaluate_pixel_level(dino_model, patch_decoder,
         img_raw = raw_tf(img_pil)                                  # [3, 224, 224]
         dino_in = dino_norm(img_raw).unsqueeze(0).to(device)
 
-        feats       = dino_model.forward_features(dino_in)         # [1, 257, D]
+        feats       = dino_model(dino_in)                           # [1, 257, D]
         patch_feats = feats[:, 1:, :]                              # [1, 256, D]
 
         recon_t = patch_decoder(patch_feats).squeeze(0).cpu()      # [3, 224, 224]
@@ -796,7 +951,7 @@ if __name__ == "__main__":
                         default='/n/netscratch/howe_lab_seas/Lab/eguzman/dinov2/Models')
 
     # Hyperparameters
-    parser.add_argument("--backbone",        type=str,   default='vits14',
+    parser.add_argument("--backbone",        type=str,   default='vitl14',
                         choices=['vits14', 'vitb14', 'vitl14', 'vitg14'],
                         help="DINOv2 backbone size.")
     parser.add_argument("--K",               type=int,   default=None,
@@ -815,8 +970,8 @@ if __name__ == "__main__":
     parser.add_argument("--ssim_weight",     type=float, default=1.0)
     parser.add_argument("--aug_copies",      type=float, default=0.0,
                         help="Fraction of extra augmented images added to the training set.")
-    parser.add_argument("--aug_strength",    type=str,   default='strong', choices=['weak', 'strong'],
-                        help="Augmentation strength for the extra copies.")
+    parser.add_argument("--aug_strength",    type=str,   default='strong', choices=['weak', 'strong', 'defect'],
+                        help="Augmentation strength: 'weak', 'strong', or 'defect' (scratches/stains/blur patches).")
 
     args = parser.parse_args()
 
@@ -913,11 +1068,11 @@ if __name__ == "__main__":
     }
     timm_name, dino_dim = BACKBONE_CFG[args.backbone]
     print(f"Loading DINOv2 backbone: {args.backbone}  (dim={dino_dim})")
-    dino_model = timm.create_model(
+    _backbone = timm.create_model(
         timm_name, pretrained=True,
         num_classes=0, global_pool=''
     ).to(device).eval()
-    for param in dino_model.parameters():
+    for param in _backbone.parameters():
         param.requires_grad_(False)
     print("DINOv2 loaded and frozen.")
     LATENT_DIM = LATENT_DIM if LATENT_DIM is not None else dino_dim
@@ -925,6 +1080,13 @@ if __name__ == "__main__":
     # ---- Projectors + Decoders -----------------------------------------------
     cls_projector = CLSProjector(in_dim=dino_dim, latent_dim=LATENT_DIM).to(device)
     patch_decoder = PatchMLPDecoder(latent_dim=dino_dim).to(device)
+
+    # ---- Multi-GPU -----------------------------------------------------------
+    n_gpus = torch.cuda.device_count()
+    print(f"GPUs available: {n_gpus}")
+    dino_model    = nn.DataParallel(DINOWrapper(_backbone)) if n_gpus > 1 else DINOWrapper(_backbone)
+    cls_projector = nn.DataParallel(cls_projector)          if n_gpus > 1 else cls_projector
+    patch_decoder = nn.DataParallel(patch_decoder)          if n_gpus > 1 else patch_decoder
     wandb.watch(
         [cls_projector, patch_decoder],
         log="all",          # log gradients + parameters
@@ -956,11 +1118,18 @@ if __name__ == "__main__":
     wandb.config.update({"n_train_images": n_base, "n_train_with_aug": n_base + n_aug},
                         allow_val_change=True)
 
-    # init_loader always uses the original un-augmented set so Phase-1 indices are stable
-    orig_ds      = PatchDataset(train_paths)
-    train_ds     = PatchDataset(train_paths, aug_copies=AUG_COPIES, aug_strength=AUG_STRENGTH)
-    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,  num_workers=4, pin_memory=True)
-    init_loader  = DataLoader(orig_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=4, pin_memory=True)
+    # Pre-compute backbone features once — backbone is frozen so features never change.
+    # Augmented copies are materialised here (one fixed augmentation per copy),
+    # then cached alongside the original images. Training loops never call the backbone.
+    # init_loader uses only the first n_base entries (originals, no aug) via Subset —
+    # avoids a second backbone pass and halves peak RAM usage.
+    print("\nPre-computing backbone features (one-time cost) …")
+    raw_train_ds    = PatchDataset(train_paths, aug_copies=AUG_COPIES, aug_strength=AUG_STRENGTH)
+    cached_train_ds = precompute_features(dino_model, raw_train_ds, device, batch_size=BATCH_SIZE)
+    cached_orig_ds  = torch.utils.data.Subset(cached_train_ds, range(n_base))
+    # num_workers=0: data already in RAM, multiprocessing overhead isn't worth it
+    train_loader = DataLoader(cached_train_ds, batch_size=BATCH_SIZE, shuffle=True,  num_workers=0, pin_memory=True)
+    init_loader  = DataLoader(cached_orig_ds,  batch_size=BATCH_SIZE, shuffle=False, num_workers=0, pin_memory=True)
 
     # ---- Build eval path lists -----------------------------------------------
     eval_normal_paths  = []
@@ -1016,14 +1185,14 @@ if __name__ == "__main__":
 
     # ---- Phase 0: Pretrain AE ------------------------------------------------
     pretrain_autoencoder(
-        dino_model, cls_projector, patch_decoder, train_loader,
+        cls_projector, patch_decoder, train_loader,
         epochs=PRETRAIN_EPOCHS, lr=LR, lambda_ssim=LAMBDA_SSIM, device=device,
         step_offset=0,
     )
 
     # ---- Phase 1: Initialize -------------------------------------------------
     centers, radii_0, radii_final, assignments = initialize_svdd(
-        dino_model, cls_projector, init_loader, K=K, nu=NU, eta=ETA, device=device,
+        cls_projector, init_loader, K=K, nu=NU, eta=ETA, device=device,
     )
     # Log Phase-1 cluster radii as a summary table
     radii_table = wandb.Table(columns=["cluster", "R_0", "R_final"])
@@ -1054,9 +1223,12 @@ if __name__ == "__main__":
         )
 
     # ---- Save ----------------------------------------------------------------
+    # Unwrap DataParallel so the checkpoint has no 'module.' prefix and loads
+    # cleanly on any device (CPU, MPS, single GPU).
+    def _unwrap(m): return m.module if isinstance(m, nn.DataParallel) else m
     torch.save({
-        'cls_projector': cls_projector.state_dict(),
-        'patch_decoder': patch_decoder.state_dict(),
+        'cls_projector': _unwrap(cls_projector).state_dict(),
+        'patch_decoder': _unwrap(patch_decoder).state_dict(),
         'centers':     centers,
         'radii_0':     radii_0,
         'radii_final': radii_final,

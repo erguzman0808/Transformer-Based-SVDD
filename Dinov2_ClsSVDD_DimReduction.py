@@ -107,8 +107,8 @@ CACHE_FILE = args.cache or (SINGLE_CACHE if MODE == 'single' else MULTI_CACHE)
 # ARCHITECTURE  (must match training)
 # ==============================================================================
 PATCH_SIZE  = 14
-IMG_SIZE    = 224
-DINO_DIM    = 384
+IMG_SIZE    = 518
+DINO_DIM    = 1024
 
 
 class CLSProjector(nn.Module):
@@ -163,7 +163,7 @@ cls_projector.load_state_dict(ckpt['cls_projector'])
 cls_projector.eval()
 print(f"CLS projector loaded  (dino_dim={DINO_DIM}, hidden_dim={hidden_dim}, latent_dim={LATENT_DIM})")
 
-cls_centers_np = ckpt.get('cls_centers', None)   # [K, latent_dim] or None
+cls_centers_np = ckpt.get('centers', None)   # [K, latent_dim] or None
 if cls_centers_np is not None:
     print(f"SVDD centers loaded: {cls_centers_np.shape}")
 

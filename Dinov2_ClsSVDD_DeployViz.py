@@ -32,12 +32,14 @@ import torch.nn as nn
 from torchvision import transforms
 from PIL import Image
 from sklearn.decomposition import PCA
+from sklearn.cluster import KMeans
 import umap.umap_ as umap
 import matplotlib.pyplot as plt
 
 from sklearn.metrics import (roc_auc_score, average_precision_score,
                              roc_curve, precision_recall_curve,
-                             classification_report, confusion_matrix, f1_score)
+                             classification_report, confusion_matrix, f1_score,
+                             silhouette_score, silhouette_samples)
 import timm
 
 # ==============================================================================
@@ -56,6 +58,10 @@ parser.add_argument('--deploy_cache', type=str, default=None,
                     help='Cache file for test-set latents. Defaults to deploy_mvtec_cache_{category}.npz.')
 parser.add_argument('--max_images',   type=int, default=None,
                     help='Cap images per split (useful for quick testing).')
+parser.add_argument('--K',            type=int, default=None,
+                    help='If set, fit K-Means with K clusters on training latents and evaluate '
+                         'using distance-to-nearest-center (mirrors Dinov2_DimReduction.py --eval_anomaly). '
+                         'E.g. --K 100 for fine-grained coverage of the training distribution.')
 parser.add_argument('--aug_viz',      action='store_true',
                     help='Replace anomaly data with augmented normal images.')
 parser.add_argument('--aug_repeats',  type=float, default=5,
@@ -106,14 +112,21 @@ _PALETTE = [
 _palette_extra = [c for c in _PALETTE if c not in _FIXED_COLORS.values()]
 _extra_idx = 0
 
+# Assign colors over ALL categories in sorted order first so the mapping is
+# consistent with DimReduction.py regardless of which subset is selected.
+_all_cat_colors = {}
+_extra_idx_all  = 0
+for _cat in sorted(_ALL_MVTEC_CATS):
+    if _cat in _FIXED_COLORS:
+        _all_cat_colors[_cat] = _FIXED_COLORS[_cat]
+    else:
+        _all_cat_colors[_cat] = _palette_extra[_extra_idx_all % len(_palette_extra)]
+        _extra_idx_all += 1
+
 # Build categories dict dynamically — auto-discover anomaly subdirs per category
 categories = {}
 for cat in _selected_cats:
-    if cat in _FIXED_COLORS:
-        _color = _FIXED_COLORS[cat]
-    else:
-        _color = _palette_extra[_extra_idx % len(_palette_extra)]
-        _extra_idx += 1
+    _color = _all_cat_colors.get(cat, _palette_extra[0])
     _test_base = os.path.join(_MVTEC, cat, 'test')
     _anomaly_dirs = {}
     if os.path.isdir(_test_base):
@@ -138,7 +151,7 @@ _deploy_cache = args.deploy_cache or f'{_model_stem}_deploy_{_cache_suffix}.npz'
 # ARCHITECTURE  (must match training)
 # ==============================================================================
 PATCH_SIZE = 14
-IMG_SIZE   = 224
+IMG_SIZE   = 518
 DINO_DIM   = 384  # overridden from checkpoint below
 
 
@@ -488,7 +501,7 @@ test_pca   = all_pca[N_train:]
 print(f"PCA variance explained: {sum(pca.explained_variance_ratio_):.2%}")
 
 print("Fitting UMAP on train + test data...")
-umap_reducer = umap.UMAP(n_components=2, random_state=42, n_neighbors=15, min_dist=0.1)
+umap_reducer = umap.UMAP(n_components=2, random_state=42, n_neighbors=15, min_dist=0.1, n_jobs=1)
 all_umap     = umap_reducer.fit_transform(all_latents)
 train_umap   = all_umap[:N_train]
 test_umap    = all_umap[N_train:]
@@ -975,6 +988,339 @@ if cat_eval_metrics:
               f"{m['F1_max']:>9.4f} {m['Opt-Threshold']:>12.4f} "
               f"{m['N-normal']:>8} {m['N-anomaly']:>8}")
     print("=" * 76)
+
+# ==============================================================================
+# K-MEANS EVALUATION  (--K flag)
+# Mirrors Dinov2_DimReduction.py --eval_anomaly approach.
+# Fits K-Means on SVDD training latents, uses distance to nearest center as
+# the anomaly score.  Lets you evaluate with K >> SVDD K (e.g. --K 100).
+# ==============================================================================
+if args.K is not None:
+    print(f"\n{'='*60}")
+    print(f"K-MEANS EVALUATION (K={args.K})")
+    print(f"{'='*60}")
+
+    print(f"Fitting K-Means (K={args.K}) on {len(train_latents)} training latents...")
+    kmeans_km = KMeans(n_clusters=args.K, random_state=42, n_init=10)
+    kmeans_km.fit(train_latents)
+    km_centers      = kmeans_km.cluster_centers_   # [K, latent_dim]
+    km_train_labels = kmeans_km.labels_             # [N_train] cluster assignment per image
+    sil_n        = min(5000, len(train_latents))
+    sil_idx      = np.random.default_rng(42).choice(len(train_latents), size=sil_n, replace=False)
+    sil_vals     = silhouette_samples(train_latents[sil_idx], km_train_labels[sil_idx])
+    sil_km       = sil_vals.mean()
+    print(f"K-Means fit complete.  Silhouette score (K={args.K}, training): {sil_km:.4f}")
+
+    # ── Silhouette figure ────────────────────────────────────────────────────
+    _sil_labels  = km_train_labels[sil_idx]
+    _cluster_sizes_sil = np.bincount(_sil_labels, minlength=args.K)
+    _non_empty   = np.where(_cluster_sizes_sil > 0)[0]
+    _cmap_sil    = plt.cm.tab20 if args.K <= 20 else plt.cm.hsv
+    _k_colors    = _cmap_sil(np.linspace(0, 1, args.K))
+
+    fig_sil_km, ax_sil_km = plt.subplots(figsize=(12, max(6, len(_non_empty) * 0.22)))
+    fig_sil_km.suptitle(
+        f"K-Means Silhouette  (K={args.K}, training, global={sil_km:.3f})",
+        fontsize=13, fontweight='bold')
+    ax_sil_km.axvline(sil_km, color='red', linestyle='--', lw=1.5,
+                      label=f"Global mean = {sil_km:.3f}")
+    ax_sil_km.axvline(0, color='black', linestyle='-', lw=0.8)
+
+    y_lower = 0
+    for k in _non_empty:
+        vals    = np.sort(sil_vals[_sil_labels == k])
+        y_upper = y_lower + len(vals)
+        ax_sil_km.fill_betweenx(np.arange(y_lower, y_upper), 0, vals,
+                                 alpha=0.75, color=_k_colors[k])
+        y_lower = y_upper + 2   # small gap between clusters
+
+    ax_sil_km.set_xlabel("Silhouette coefficient", fontsize=11)
+    ax_sil_km.set_ylabel(f"Clusters (K={args.K})", fontsize=11)
+    ax_sil_km.set_yticks([])
+    ax_sil_km.legend(fontsize=10)
+    ax_sil_km.grid(True, axis='x', alpha=0.3)
+    plt.tight_layout()
+    out_sil_km = f"ClsSVDD_KMeans{args.K}_Silhouette_{_cache_suffix}.png"
+    plt.savefig(out_sil_km, dpi=200, bbox_inches='tight')
+    print(f"Saved: {out_sil_km}")
+    plt.show()
+
+    def _kmeans_dist(latents, centers):
+        """Min Euclidean distance from each latent to any K-Means center."""
+        diffs = latents[:, None, :] - centers[None, :, :]   # [N, K, D]
+        dists = np.linalg.norm(diffs, axis=-1)               # [N, K]
+        return dists.min(axis=1)                             # [N]
+
+    train_dists_km = _kmeans_dist(train_latents, km_centers)
+    test_dists_km  = _kmeans_dist(test_latents,  km_centers)
+
+    # ── Per-category z-score normalization ──────────────────────────────────
+    cat_train_stats_km = {}
+    cat_train_dists_km = {}
+    for cat, cfg_cat in categories.items():
+        cat_color = cfg_cat['color']
+        cat_mask  = train_colors == cat_color
+        d = train_dists_km[cat_mask] if cat_mask.sum() else train_dists_km
+        cat_train_dists_km[cat]  = d
+        cat_train_stats_km[cat] = {'mean': d.mean(), 'std': max(d.std(), 1e-8)}
+
+    test_dists_norm_km = np.empty_like(test_dists_km)
+    for cat in categories:
+        cat_mask = all_category == cat
+        if cat_mask.sum():
+            m = cat_train_stats_km[cat]['mean']
+            s = cat_train_stats_km[cat]['std']
+            test_dists_norm_km[cat_mask] = (test_dists_km[cat_mask] - m) / s
+
+    # Build per-category normal distance lookup
+    cat_normal_dists_km = {}
+    for cat, cfg_cat in categories.items():
+        mask = (all_category == cat) & (~all_is_anomaly)
+        if mask.sum():
+            cat_normal_dists_km[cat] = test_dists_km[mask]
+
+    # Collect anomaly entries
+    anom_entries_km = []
+    if args.aug_viz:
+        for cat in categories:
+            mask = (all_category == cat) & (all_split == 'augmented')
+            if mask.sum():
+                anom_entries_km.append((cat, 'augmented', test_dists_km[mask]))
+    else:
+        for cat, cfg_cat in categories.items():
+            for anom_name in cfg_cat['anomalies']:
+                mask = (all_category == cat) & (all_split == anom_name)
+                if mask.sum():
+                    anom_entries_km.append((cat, anom_name, test_dists_km[mask]))
+
+    # ── Score distribution grid ─────────────────────────────────────────────
+    _all_d_km  = np.concatenate([train_dists_km, test_dists_km])
+    _x_max_km  = np.percentile(_all_d_km, 99) * 1.1
+    _bins_km   = np.linspace(0, _x_max_km, 40)
+
+    def _nh_km(dists, bins):
+        counts, _ = np.histogram(dists, bins=bins)
+        return counts / counts.max() if counts.max() > 0 else counts.astype(float)
+
+    N_COLS_KM = 4
+    N_ROWS_KM = max(1, int(np.ceil(len(anom_entries_km) / N_COLS_KM)))
+    fig_km, axes_km = plt.subplots(N_ROWS_KM, N_COLS_KM,
+                                    figsize=(5 * N_COLS_KM, 4 * N_ROWS_KM),
+                                    sharey=True)
+    fig_km.suptitle(
+        f"K-Means Score Distributions per Anomaly Type  (K={args.K})\n"
+        "(Training · Normal · Anomaly)",
+        fontsize=14, fontweight='bold')
+    axes_km_flat = np.array(axes_km).flatten()
+
+    for i, (cat, anom_name, anom_dists_km) in enumerate(anom_entries_km):
+        ax = axes_km_flat[i]
+        tr_d  = cat_train_dists_km.get(cat, train_dists_km)
+        nor_d = cat_normal_dists_km.get(cat, np.array([0.0]))
+
+        ax.bar(_bins_km[:-1], _nh_km(tr_d,  _bins_km), width=np.diff(_bins_km),
+               align='edge', color='gray', alpha=0.2, edgecolor='none', zorder=1)
+        ax.step(np.append(_bins_km[:-1], _bins_km[-1]), np.append(_nh_km(tr_d, _bins_km), 0),
+                color='gray', lw=1.2, where='post', label=f'Training (n={len(tr_d)})', zorder=2)
+
+        ax.bar(_bins_km[:-1], _nh_km(nor_d, _bins_km), width=np.diff(_bins_km),
+               align='edge', color='mediumseagreen', alpha=0.45, edgecolor='none', zorder=3)
+        ax.step(np.append(_bins_km[:-1], _bins_km[-1]), np.append(_nh_km(nor_d, _bins_km), 0),
+                color='mediumseagreen', lw=1.5, where='post',
+                label=f'{cat} normal (n={len(nor_d)})', zorder=4)
+
+        ax.bar(_bins_km[:-1], _nh_km(anom_dists_km, _bins_km), width=np.diff(_bins_km),
+               align='edge', color='tomato', alpha=0.55, edgecolor='none', zorder=5)
+        ax.step(np.append(_bins_km[:-1], _bins_km[-1]),
+                np.append(_nh_km(anom_dists_km, _bins_km), 0),
+                color='tomato', lw=1.5, where='post',
+                label=f'{anom_name} (n={len(anom_dists_km)})', zorder=6)
+
+        ax.set_title(f'{cat} — {anom_name}', fontsize=10, fontweight='bold')
+        ax.set_xlabel(f"Distance to nearest K-Means center (K={args.K})", fontsize=8)
+        ax.set_ylabel("Density", fontsize=8)
+        ax.set_ylim(0, 1.05)
+        ax.legend(fontsize=7, loc='upper right')
+        ax.grid(True, alpha=0.3)
+
+    for j in range(len(anom_entries_km), len(axes_km_flat)):
+        axes_km_flat[j].set_visible(False)
+
+    plt.tight_layout()
+    out_dist_km = f"ClsSVDD_KMeans{args.K}_DistGrid_{_cache_suffix}.png"
+    plt.savefig(out_dist_km, dpi=300, bbox_inches='tight')
+    print(f"Saved: {out_dist_km}")
+    plt.show()
+
+    # ── Pooled ROC + PR ─────────────────────────────────────────────────────
+    y_true_km  = all_is_anomaly.astype(int)
+    y_score_km = test_dists_norm_km
+
+    fpr_km, tpr_km, thresh_km = roc_curve(y_true_km, y_score_km)
+    opt_thresh_km = thresh_km[np.argmax(tpr_km - fpr_km)]
+    auroc_km = roc_auc_score(y_true_km, y_score_km)
+    auprc_km = average_precision_score(y_true_km, y_score_km)
+    prec_km, rec_km, _ = precision_recall_curve(y_true_km, y_score_km)
+    f1_max_pooled_km = float((2 * prec_km * rec_km / (prec_km + rec_km + 1e-8)).max())
+
+    # Per-category AUROC / AP / F1_max (on raw km distances — same scale within category)
+    per_cat_auroc_km, per_cat_auprc_km, per_cat_f1max_km = {}, {}, {}
+    for cat in categories:
+        cat_mask = all_category == cat
+        if cat_mask.sum() == 0 or y_true_km[cat_mask].sum() == 0:
+            continue
+        per_cat_auroc_km[cat]  = roc_auc_score(y_true_km[cat_mask], test_dists_km[cat_mask])
+        per_cat_auprc_km[cat]  = average_precision_score(y_true_km[cat_mask], test_dists_km[cat_mask])
+        _p, _r, _ = precision_recall_curve(y_true_km[cat_mask], test_dists_km[cat_mask])
+        per_cat_f1max_km[cat] = float((2 * _p * _r / (_p + _r + 1e-8)).max())
+
+    mean_auroc_km = float(np.mean(list(per_cat_auroc_km.values()))) if per_cat_auroc_km else float('nan')
+    mean_auprc_km = float(np.mean(list(per_cat_auprc_km.values()))) if per_cat_auprc_km else float('nan')
+    mean_f1max_km = float(np.mean(list(per_cat_f1max_km.values()))) if per_cat_f1max_km else float('nan')
+
+    fig_roc_km, (ax_roc_km, ax_pr_km) = plt.subplots(1, 2, figsize=(12, 5))
+    fig_roc_km.suptitle(f"K-Means (K={args.K}) — ROC & Precision-Recall Curves",
+                        fontsize=13, fontweight='bold')
+
+    ax_roc_km.plot(fpr_km, tpr_km, color='steelblue', lw=2,
+                   label=f'Pooled AUROC (z-scored) = {auroc_km:.4f}')
+    ax_roc_km.axhline(mean_auroc_km, color='darkorange', lw=1.5, ls='--',
+                      label=f'Mean per-cat AUROC = {mean_auroc_km:.4f}')
+    ax_roc_km.plot([0, 1], [0, 1], 'k--', lw=1)
+    ax_roc_km.set_xlabel("False Positive Rate"); ax_roc_km.set_ylabel("True Positive Rate")
+    ax_roc_km.set_title("ROC Curve"); ax_roc_km.legend(fontsize=9); ax_roc_km.grid(True, alpha=0.3)
+
+    ax_pr_km.plot(rec_km, prec_km, color='tomato', lw=2,
+                  label=f'Pooled AUPRC (z-scored) = {auprc_km:.4f}')
+    ax_pr_km.axhline(mean_auprc_km, color='darkorange', lw=1.5, ls='--',
+                     label=f'Mean per-cat AUPRC = {mean_auprc_km:.4f}')
+    ax_pr_km.set_xlabel("Recall"); ax_pr_km.set_ylabel("Precision")
+    ax_pr_km.set_title("Precision-Recall Curve"); ax_pr_km.legend(fontsize=9); ax_pr_km.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    out_roc_km = f"ClsSVDD_KMeans{args.K}_ROC_{_cache_suffix}.png"
+    plt.savefig(out_roc_km, dpi=300, bbox_inches='tight')
+    print(f"Saved: {out_roc_km}")
+    plt.show()
+
+    # ── Per-category distance histogram + ROC ───────────────────────────────
+    eval_cats_km = list(categories.keys())
+    fig_cae_km, axes_cae_km = plt.subplots(len(eval_cats_km), 2,
+                                            figsize=(12, 4 * len(eval_cats_km)),
+                                            squeeze=False)
+    fig_cae_km.suptitle(
+        f"K-Means (K={args.K}) — Per-Category Distance Histogram & ROC Curve",
+        fontsize=13, fontweight='bold')
+
+    cat_eval_metrics_km = {}
+    for i, cat in enumerate(eval_cats_km):
+        cat_mask  = all_category == cat
+        norm_mask = cat_mask & (~all_is_anomaly)
+        anom_mask = cat_mask & all_is_anomaly
+
+        if norm_mask.sum() == 0 or anom_mask.sum() == 0:
+            axes_cae_km[i, 0].set_visible(False)
+            axes_cae_km[i, 1].set_visible(False)
+            continue
+
+        norm_d_cat = test_dists_km[norm_mask]
+        anom_d_cat = test_dists_km[anom_mask]
+        scores_cat = np.concatenate([norm_d_cat, anom_d_cat])
+        labels_cat = np.concatenate([np.zeros(len(norm_d_cat)), np.ones(len(anom_d_cat))])
+
+        roc_auc_cat_km  = roc_auc_score(labels_cat, scores_cat)
+        pr_auc_cat_km   = average_precision_score(labels_cat, scores_cat)
+        fpr_c, tpr_c, thr_c = roc_curve(labels_cat, scores_cat)
+        _p_c, _r_c, _  = precision_recall_curve(labels_cat, scores_cat)
+        f1_max_c        = float((2 * _p_c * _r_c / (_p_c + _r_c + 1e-8)).max())
+        opt_thr_c       = thr_c[np.argmax(tpr_c - fpr_c)]
+
+        cat_eval_metrics_km[cat] = {
+            'AU-ROC':        roc_auc_cat_km,
+            'AP':            pr_auc_cat_km,
+            'F1_max':        f1_max_c,
+            'Opt-Threshold': opt_thr_c,
+            'N-normal':      int(norm_mask.sum()),
+            'N-anomaly':     int(anom_mask.sum()),
+        }
+
+        # Distance histogram
+        ax_h = axes_cae_km[i, 0]
+        bins_c = np.linspace(min(norm_d_cat.min(), anom_d_cat.min()),
+                             max(norm_d_cat.max(), anom_d_cat.max()), 40)
+        ax_h.hist(norm_d_cat, bins=bins_c, alpha=0.6, color='steelblue', density=True,
+                  label=f'Normal (n={len(norm_d_cat)})')
+        ax_h.hist(anom_d_cat, bins=bins_c, alpha=0.6, color='tomato', density=True,
+                  label=f'Anomaly (n={len(anom_d_cat)})')
+        ax_h.axvline(norm_d_cat.mean(), color='steelblue', ls='--', lw=1.5,
+                     label=f'Normal mean={norm_d_cat.mean():.3f}')
+        ax_h.axvline(anom_d_cat.mean(), color='tomato', ls='--', lw=1.5,
+                     label=f'Anomaly mean={anom_d_cat.mean():.3f}')
+        ax_h.axvline(opt_thr_c, color='black', ls='-', lw=1.5,
+                     label=f'Threshold={opt_thr_c:.3f}')
+        ax_h.set_title(f"{cat} — Distance Histogram  (F1_max={f1_max_c:.3f})",
+                       fontsize=11, fontweight='bold')
+        ax_h.set_xlabel(f"Distance to nearest K-Means center (K={args.K})")
+        ax_h.set_ylabel("Density")
+        ax_h.legend(fontsize=8); ax_h.grid(True, alpha=0.3)
+
+        # ROC curve
+        ax_r = axes_cae_km[i, 1]
+        ax_r.plot(fpr_c, tpr_c, color='royalblue', lw=2,
+                  label=f'ROC-AUC = {roc_auc_cat_km:.4f}')
+        ax_r.plot([0, 1], [0, 1], 'k--', lw=1)
+        ax_r.set_title(f"{cat} — ROC Curve  (AP={pr_auc_cat_km:.4f}  F1_max={f1_max_c:.4f})",
+                       fontsize=11, fontweight='bold')
+        ax_r.set_xlabel("False Positive Rate"); ax_r.set_ylabel("True Positive Rate")
+        ax_r.legend(fontsize=9); ax_r.grid(True, alpha=0.3)
+        ax_r.set_xlim(0, 1); ax_r.set_ylim(0, 1.05)
+
+    plt.tight_layout()
+    out_cae_km = f"ClsSVDD_KMeans{args.K}_CategoryEval_{_cache_suffix}.png"
+    plt.savefig(out_cae_km, dpi=300, bbox_inches='tight')
+    print(f"Saved: {out_cae_km}")
+    plt.show()
+
+    # ── Print summary ────────────────────────────────────────────────────────
+    print(f"\n{'='*60}")
+    print(f"K-MEANS EVALUATION SUMMARY (K={args.K})")
+    print(f"  Silhouette score (training)      : {sil_km:.4f}")
+    print(f"  Mean AU-ROC  (avg of per-cat)    : {mean_auroc_km:.4f}  ← primary metric")
+    print(f"  Mean AP      (avg of per-cat)    : {mean_auprc_km:.4f}")
+    print(f"  Mean F1_max  (avg of per-cat)    : {mean_f1max_km:.4f}")
+    print(f"  Pooled AU-ROC (z-scored)         : {auroc_km:.4f}")
+    print(f"  Pooled AP     (z-scored)         : {auprc_km:.4f}")
+    print(f"  Pooled F1_max (z-scored)         : {f1_max_pooled_km:.4f}")
+    print(f"\nPer-category normalization stats (mean, std of training dists):")
+    for cat, s in cat_train_stats_km.items():
+        print(f"  {cat:<8}  mean={s['mean']:.4f}  std={s['std']:.4f}")
+    print(f"\nPer-anomaly-type AUROC:")
+    for cat, cfg_cat in categories.items():
+        if args.aug_viz:
+            mask = (all_category == cat) & (all_split == 'augmented')
+            if mask.sum() and y_true_km[mask].sum():
+                a = roc_auc_score(y_true_km[mask], test_dists_km[mask])
+                print(f"  {cat}/augmented            AUROC={a:.4f}")
+        else:
+            for anom_name in cfg_cat['anomalies']:
+                norm_mask_a = (all_category == cat) & (~all_is_anomaly)
+                anom_mask_a = (all_category == cat) & (all_split == anom_name)
+                if norm_mask_a.sum() == 0 or anom_mask_a.sum() == 0:
+                    continue
+                combined_mask = norm_mask_a | anom_mask_a
+                a = roc_auc_score(y_true_km[combined_mask], test_dists_km[combined_mask])
+                print(f"  {cat}/{anom_name:<20}  AUROC={a:.4f}")
+
+    if cat_eval_metrics_km:
+        print(f"\n{'='*76}")
+        print(f"{'Category':<12} {'AU-ROC':>9} {'AP':>9} "
+              f"{'F1_max':>9} {'Threshold':>12} {'N-norm':>8} {'N-anom':>8}")
+        print("-" * 76)
+        for cat, m in cat_eval_metrics_km.items():
+            print(f"{cat:<12} {m['AU-ROC']:>9.4f} {m['AP']:>9.4f} "
+                  f"{m['F1_max']:>9.4f} {m['Opt-Threshold']:>12.4f} "
+                  f"{m['N-normal']:>8} {m['N-anomaly']:>8}")
+        print("=" * 76)
 
 # ==============================================================================
 # SUMMARY
